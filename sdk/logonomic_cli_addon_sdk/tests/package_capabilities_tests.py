@@ -18,19 +18,67 @@ set_target_properties(logonomic_cli_addon_index PROPERTIES IMPORTED_LOCATION "${
 add_executable(probe probe.cpp)
 logonomic_cli_addon_package_platform(package_platform)
 configure_file(manifest.json.in generated/logonomic-cli-addon.json @ONLY)
+set(package_options)
 if(GENERATED_CAPABILITIES)
     set(capabilities "${CMAKE_CURRENT_BINARY_DIR}/generated capabilities")
     file(MAKE_DIRECTORY "${capabilities}")
     configure_file(generated-sidecar.json "${capabilities}/fixture-origin@1.json" COPYONLY)
-    logonomic_cli_addon_add_package(probe_package org.example.capabilities-fixture package_directory
-        ADAPTER probe CAPABILITIES_DIRECTORY "${capabilities}" PROJECT_LICENSE LICENSE)
+    list(APPEND package_options CAPABILITIES_DIRECTORY "${capabilities}" PROJECT_LICENSE LICENSE)
 else()
     set(capabilities "${CMAKE_CURRENT_SOURCE_DIR}/package/capabilities")
-    logonomic_cli_addon_add_package(probe_package org.example.capabilities-fixture package_directory ADAPTER probe)
 endif()
+if(CUSTOM_FINALIZER)
+    add_executable(probe_helper probe.cpp)
+    logonomic_cli_addon_package_directory(org.example.capabilities-fixture package_directory)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        logonomic_cli_addon_package_indexer(finalizer_index_command finalizer_index_dependencies
+            LINUX_RUNTIME CONTROLLED_TARGETS probe probe_helper)
+    else()
+        logonomic_cli_addon_package_indexer(finalizer_index_command finalizer_index_dependencies)
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+        logonomic_cli_addon_macos_runtime_deployer(macos_deployer)
+        set(finalizer_runtime_command "${Python3_EXECUTABLE}" -B "${macos_deployer}"
+            --package "${package_directory}" --configuration "$<CONFIG>"
+            --input "$<TARGET_FILE:probe>" adapter/probe --executable adapter/probe
+            --input "$<TARGET_FILE:probe_helper>" helpers/probe_helper --executable helpers/probe_helper)
+        if(CMAKE_OSX_DEPLOYMENT_TARGET)
+            list(APPEND finalizer_runtime_command --minimum-macos "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        endif()
+        list(APPEND finalizer_index_dependencies "${macos_deployer}")
+    endif()
+    configure_file(finalize.cmake.in generated/finalize.cmake.in @ONLY)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/finalize-$<CONFIG>.cmake"
+        INPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/finalize.cmake.in")
+    list(APPEND package_options HELPERS probe_helper
+        FINALIZE_COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_BINARY_DIR}/finalize-$<CONFIG>.cmake"
+        FINALIZE_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/finalize-$<CONFIG>.cmake"
+            "${CMAKE_CURRENT_SOURCE_DIR}/finalizer-resource.txt" ${finalizer_index_dependencies})
+endif()
+logonomic_cli_addon_add_package(probe_package org.example.capabilities-fixture package_directory
+    ADAPTER probe ${package_options})
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/package-path-$<CONFIG>.txt" CONTENT "${package_directory}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/capabilities-path.txt" "${capabilities}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/platform.txt" "${package_platform}")
+"""
+
+FINALIZER = r"""
+set(package_directory [==[@package_directory@]==])
+foreach(relative "adapter/probe@CMAKE_EXECUTABLE_SUFFIX@"
+        "helpers/probe_helper@CMAKE_EXECUTABLE_SUFFIX@" "notices/LICENSE")
+    if(NOT EXISTS "${package_directory}/${relative}")
+        message(FATAL_ERROR "Finalization started before package input ${relative} was copied")
+    endif()
+endforeach()
+file(MAKE_DIRECTORY "${package_directory}/assets")
+file(COPY_FILE "@CMAKE_CURRENT_SOURCE_DIR@/finalizer-resource.txt" "${package_directory}/assets/finalizer.txt")
+set(runtime_command [==[@finalizer_runtime_command@]==])
+if(runtime_command)
+    execute_process(COMMAND ${runtime_command} COMMAND_ERROR_IS_FATAL ANY)
+endif()
+set(index_command [==[@finalizer_index_command@]==])
+execute_process(COMMAND ${index_command} "${package_directory}" COMMAND_ERROR_IS_FATAL ANY)
 """
 
 MANIFEST = {
@@ -56,13 +104,17 @@ def run(*arguments):
     subprocess.run([str(argument) for argument in arguments], check=True)
 
 
-def exercise(options, root, generated):
+def exercise(options, root, generated, custom_finalizer=False):
     source = root / "source"
     build = root / "build"
     (source / "package/capabilities").mkdir(parents=True)
     (source / "CMakeLists.txt").write_text(PROJECT, encoding="utf-8")
     (source / "probe.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
     (source / "manifest.json.in").write_text(json.dumps(MANIFEST), encoding="utf-8")
+    finalizer_resource = source / "finalizer-resource.txt"
+    if custom_finalizer:
+        (source / "finalize.cmake.in").write_text(FINALIZER, encoding="utf-8")
+        finalizer_resource.write_bytes(b"Caller finalizer input\n")
     project_license = source / "LICENSE"
     project_license.write_bytes(b"Fixture project license\r\nSecond line\r\n")
     vendor_notice = source / "package/notices/vendor.txt"
@@ -78,7 +130,8 @@ def exercise(options, root, generated):
     configure = [options.cmake, "-S", source, "-B", build, "-G", options.generator,
                  "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_FASTBUILD_CAPTURE_SYSTEM_ENV=OFF",
                  f"-DSDK_SOURCE={options.sdk_source}", f"-DINDEX_TOOL={options.index_tool}",
-                 f"-DGENERATED_CAPABILITIES={'ON' if generated else 'OFF'}"]
+                 f"-DGENERATED_CAPABILITIES={'ON' if generated else 'OFF'}",
+                 f"-DCUSTOM_FINALIZER={'ON' if custom_finalizer else 'OFF'}"]
     for name, value in (("CMAKE_MAKE_PROGRAM", options.make_program),
                         ("CMAKE_CXX_COMPILER", options.compiler),
                         ("CMAKE_TOOLCHAIN_FILE", options.toolchain)):
@@ -113,6 +166,14 @@ def exercise(options, root, generated):
                 raise AssertionError(f"Incorrect project license index entry: {notice}")
         elif packaged_license.exists():
             raise AssertionError("A root license is packaged only on explicit request")
+        if custom_finalizer:
+            payload = finalizer_resource.read_bytes()
+            if (package / "assets/finalizer.txt").read_bytes() != payload:
+                raise AssertionError("The caller finalizer must consume its declared input")
+            files = json.loads((package / "package.files.json").read_bytes())["files"]
+            resource = next(entry for entry in files if entry["path"] == "assets/finalizer.txt")
+            if resource["sha256"] != hashlib.sha256(payload).hexdigest():
+                raise AssertionError("The index must seal the caller finalizer's bytes")
         run(options.validate_tool, package, "--platform", platform)
 
     expected = {"fixture-origin@1.json": template.read_bytes() if generated else original.read_bytes()}
@@ -125,6 +186,11 @@ def exercise(options, root, generated):
     assemble()
     if unchanged != (index.stat().st_mtime_ns, index.read_bytes()):
         raise AssertionError("An unchanged package was unnecessarily reassembled")
+
+    if custom_finalizer:
+        finalizer_resource.write_bytes(b"Updated caller finalizer input\n")
+        assemble()
+        verify(expected)
 
     project_license.write_bytes(b"Updated fixture project license, with no trailing newline")
     assemble()
@@ -191,6 +257,7 @@ def main():
         root = Path(directory)
         exercise(options, root / "default", False)
         exercise(options, root / "generated", True)
+        exercise(options, root / "custom-finalizer", True, True)
 
 
 if __name__ == "__main__":

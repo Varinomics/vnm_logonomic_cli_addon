@@ -11,8 +11,8 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
@@ -21,7 +21,12 @@ import time
 
 def run(command: list[str]) -> None:
     print('+', subprocess.list2cmdline(command), flush=True)
-    subprocess.run(command, check=True, timeout=900)
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding='utf-8', errors='replace', timeout=900)
+    print(result.stdout, end='', flush=True)
+    result.check_returncode()
+    if '-dist' in command:
+        require('FBuild: OK:' in result.stdout, 'FASTBuild did not report a successful build')
 
 
 def require(condition: bool, message: str) -> None:
@@ -37,6 +42,14 @@ def main() -> int:
         parser.add_argument('--' + name, default='')
     parser.add_argument('--cmake-definition', action='append', default=[], metavar='NAME=VALUE',
                         help='Forward a selected dependency or runtime input to the isolated configure')
+    parser.add_argument('--protected-input', action='append', default=[], metavar='PATH',
+                        help='Existing dependency or runtime input that scratch must not overlap')
+    parser.add_argument('--require-queued-build', action='store_true',
+                        help='Run nested configure/build through queued-build, including FASTBuild completion checks')
+    parser.add_argument('--check-qt-runtime', action='store_true',
+                        help='Require the indexed QtCore closure and its attribution and byte hashes')
+    parser.add_argument('--check-staged-repair', action='store_true',
+                        help='Require the recipe to repair damaged and missing staged resources')
     args = parser.parse_args()
     for definition in args.cmake_definition:
         name, separator, _ = definition.partition('=')
@@ -51,6 +64,9 @@ def main() -> int:
         # TMPDIR may itself point inside an input checkout. Refuse before
         # copying so the temporary source cannot recursively include itself.
         protected_inputs = [source, sdk]
+        for value in args.protected_input:
+            if value:
+                protected_inputs.append(Path(value).resolve(strict=True))
         for protected in protected_inputs:
             require(root != protected and root not in protected.parents and
                     protected not in root.parents,
@@ -79,11 +95,12 @@ def main() -> int:
         require(not any(path.exists() or path.is_symlink() for path in (asset_a, asset_b)),
                 'reserved test resource already present')
         asset_a.write_bytes(b'isolated membership oracle\n')
-        configure = [args.cmake, '-S', str(copied), '-B', str(build), '-G', args.generator,
-                     '-DLOGONOMIC_CLI_ADDON_SDK_SOURCE=' + str(sdk),
-                     '-DLOGONOMIC_CLI_ADDON_RECIPE_TESTS=OFF',
-                     '-DFETCHCONTENT_FULLY_DISCONNECTED=ON',
-                     '-DFETCHCONTENT_UPDATES_DISCONNECTED=ON']
+        configure = [args.cmake, '-S', str(copied), '-B', str(build), '-G', args.generator]
+        definitions = [
+            ('LOGONOMIC_CLI_ADDON_SDK_SOURCE', str(sdk)),
+            ('LOGONOMIC_CLI_ADDON_RECIPE_TESTS', 'OFF'),
+            ('FETCHCONTENT_FULLY_DISCONNECTED', 'ON'),
+            ('FETCHCONTENT_UPDATES_DISCONNECTED', 'ON')]
         if args.generator_platform:
             configure += ['-A', args.generator_platform]
         if args.toolset:
@@ -93,12 +110,36 @@ def main() -> int:
                            ('prefix_path', 'CMAKE_PREFIX_PATH')):
             value = getattr(args, field)
             if value:
-                configure.append('-D' + key + '=' + value)
-        configure.extend('-D' + definition for definition in args.cmake_definition)
-        run(configure)
+                definitions.append((key, value))
+        definitions.extend(definition.split('=', 1) for definition in args.cmake_definition)
+        # PowerShell -File interprets a colon in -DNAME=C:/... as parameter
+        # syntax. A CMake initial-cache file preserves exact values (including
+        # semicolon lists), while the queue still sees the direct CMake command.
+        initial_cache = root / 'initial-cache.cmake'
+        cache_lines = []
+        for key, value in definitions:
+            delimiter = '='
+            while ']' + delimiter + ']' in value:
+                delimiter += '='
+            cache_lines.append(f'set({key} [{delimiter}[{value}]{delimiter}] CACHE STRING "" FORCE)')
+        initial_cache.write_text('\n'.join(cache_lines) + '\n', encoding='utf-8')
+        configure += ['-C', str(initial_cache)]
+        queue = None
+        if args.require_queued_build:
+            queue = shutil.which('queued-build')
+            require(queue is not None, 'queued-build is required for nested compiler invocations')
+            if args.generator == 'FASTBuild':
+                run([queue, '--check-xenia'])
+        run([queue, '--slots', '1', '--', *configure] if queue else configure)
         command = [args.cmake, '--build', str(build), '--target', args.target]
         if args.config:
             command += ['--config', args.config]
+        if queue and args.generator == 'FASTBuild':
+            command += ['--', '-dist', '-nolocalrace']
+        elif args.generator != 'FASTBuild':
+            command += ['--parallel', '2']
+        if queue:
+            command = [queue, '--slots', '2', '--', *command]
         run(command)
         candidates = []
         for index in (build / 'package').rglob('package.files.json'):
@@ -122,6 +163,23 @@ def main() -> int:
                             'payload differs from the exact current source resource')
                     require(entries[0]['sha256'].lower() == hashlib.sha256(expected_bytes).hexdigest(),
                             'indexed digest differs from exact source and payload bytes')
+            if args.check_qt_runtime:
+                runtime_entries = [entry for entry in index['files']
+                                   if entry['resource'].get('provenance') in (
+                                       'provenance/runtime.txt', 'provenance/linux-runtime.json')
+                                   and entry['path'].startswith(('adapter/', 'helpers/'))]
+                require(any('Qt6Core' in entry['path'] or Path(entry['path']).name == 'QtCore'
+                            for entry in runtime_entries),
+                        'actual adapter QtCore runtime is absent from the indexed closure')
+                for entry in runtime_entries:
+                    payload = package / entry['path']
+                    require(payload.is_file() and not payload.is_symlink(),
+                            'runtime closure contains a non-regular package member')
+                    require(entry['resource']['origin'] == 'third-party'
+                            and entry['resource']['notice'] == 'notices/runtime.txt',
+                            'runtime attribution is absent from integrity index')
+                    require(entry['sha256'].lower() == hashlib.sha256(payload.read_bytes()).hexdigest(),
+                            'runtime digest differs from packaged bytes')
             # The public validator checks index membership and content, not
             # just the existence of a freshly written index file.
             run([args.validator, str(package), '--platform', args.platform])
@@ -133,6 +191,16 @@ def main() -> int:
         rebuild()
         require((package / 'package.files.json').stat().st_mtime_ns == stamp, 'no-op rebuild rewrote package index')
         require(hashlib.sha256((package / 'package.files.json').read_bytes()).hexdigest() == digest, 'no-op rebuild changed index')
+        if args.check_staged_repair:
+            staged_asset = package / 'assets/cli-addon-membership-a.txt'
+            staged_stamp = staged_asset.stat()
+            staged_asset.write_bytes(b'damaged staged resource\n')
+            os.utime(staged_asset, ns=(staged_stamp.st_atime_ns, staged_stamp.st_mtime_ns))
+            rebuild()
+            check(True, False)
+            staged_asset.unlink()
+            rebuild()
+            check(True, False)
         # Separate filesystem timestamp ticks; this is not an asynchronous
         # safety assertion or a replacement for a synchronous product oracle.
         time.sleep(1.1)
