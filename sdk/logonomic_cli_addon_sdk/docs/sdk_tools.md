@@ -55,6 +55,10 @@ library target is `logonomic_cli_addon_sdk` with the alias
 
 Source consumers can use the following package recipe functions.
 
+- `logonomic_cli_addon_sdk_configure_target(target)` applies the SDK's C++20,
+  compiler-warning and Windows API settings to a provider target. Link the
+  target to `logonomic_cli_addon_sdk::sdk` separately, and keep provider-specific
+  dependencies and compile settings in the provider's recipe.
 - `logonomic_cli_addon_add_package(target package_id out_directory ADAPTER
   target ...)` assembles an adapter, its declared sidecars and package files,
   and writes their integrity index. The [DeskTool project](../examples/desktool/CMakeLists.txt)
