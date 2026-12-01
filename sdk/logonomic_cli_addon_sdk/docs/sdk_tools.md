@@ -90,6 +90,23 @@ installed package. Selection changes on desktop restart. See the
 Provider recipes select their payload assembly and third-party index
 declarations. The shared recipe supplies the native runtime stages.
 
+## Optional bounded HTTPS transport
+
+Providers that make a bounded authenticated quota request may call
+`logonomic_cli_addon_add_bounded_https()` and link
+`logonomic_cli_addon_sdk::bounded_https`. The request in
+[`bounded_https.h`](../include/logonomic_cli_addon/bounded_https.h) supplies the
+host, path, headers, response limit and steady-clock deadline. Providers retain
+endpoint selection, credential lookup, response parsing and fallback policy.
+
+This component uses WinHTTP on Windows and curl elsewhere. It is not linked by
+the ordinary SDK, its tools or providers that do not opt in. In a standalone SDK
+build, `-DLOGONOMIC_CLI_ADDON_SDK_BUILD_BOUNDED_HTTPS=ON` selects it explicitly.
+With SDK tests enabled, non-Windows builds also register
+`logonomic_cli_addon_bounded_https_tests`, which exercises the production curl
+backend with deterministic link-time doubles. Native Windows transport and live
+server behavior remain separate platform checks.
+
 ## Building an existing provider
 
 From the provider checkout, install its documented dependencies and point its
