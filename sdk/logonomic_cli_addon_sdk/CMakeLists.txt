@@ -174,6 +174,12 @@ logonomic_cli_addon_sdk_configure_target(logonomic_cli_addon_unknown_fixture_hel
 include(fixtures/packages.cmake)
 include(cmake/package.cmake)
 include(cmake/filesystem_lifecycle_observer.cmake)
+include(cmake/bounded_https.cmake)
+
+option(LOGONOMIC_CLI_ADDON_SDK_BUILD_BOUNDED_HTTPS "Build the optional bounded HTTPS component" OFF)
+if(LOGONOMIC_CLI_ADDON_SDK_BUILD_BOUNDED_HTTPS)
+    logonomic_cli_addon_add_bounded_https()
+endif()
 
 function(logonomic_cli_addon_sdk_test_groups output)
     set(groups --exclude-group fixture_paced_progress_lifetime)
@@ -189,6 +195,20 @@ function(logonomic_cli_addon_sdk_test_groups output)
 endfunction()
 
 if(LOGONOMIC_CLI_ADDON_SDK_BUILD_TESTS)
+    if(TARGET logonomic_cli_addon_sdk::bounded_https AND NOT WIN32)
+        # Compile the production backend against link-time curl doubles. No
+        # network or timing-sensitive server is needed for these contracts.
+        add_executable(logonomic_cli_addon_bounded_https_tests
+            tests/bounded_https_tests.cpp src/bounded_https.cpp)
+        target_link_libraries(logonomic_cli_addon_bounded_https_tests PRIVATE
+            logonomic_cli_addon_sdk::headers CURL::libcurl)
+        logonomic_cli_addon_sdk_configure_target(logonomic_cli_addon_bounded_https_tests)
+        if(_logonomic_cli_addon_sdk_top_level)
+            enable_testing()
+            add_test(NAME logonomic_cli_addon_bounded_https_tests COMMAND logonomic_cli_addon_bounded_https_tests)
+            set_tests_properties(logonomic_cli_addon_bounded_https_tests PROPERTIES TIMEOUT 30)
+        endif()
+    endif()
     add_executable(logonomic_cli_addon_launcher_utilities_tests tests/launcher_utilities_tests.cpp)
     target_link_libraries(logonomic_cli_addon_launcher_utilities_tests PRIVATE logonomic_cli_addon_sdk::sdk)
     logonomic_cli_addon_sdk_configure_target(logonomic_cli_addon_launcher_utilities_tests)
