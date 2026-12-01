@@ -469,6 +469,13 @@ Providers with additional selected inputs pass repeated
 Qt notice source and exact runtime acquisition material. These definitions reach
 the isolated configure unchanged so its disconnected build uses the same owned
 dependencies and supplier evidence as the invoking package build.
+Values are written through a CMake initial-cache file so drive-letter paths and
+semicolon lists also survive queued PowerShell invocation. Repeated
+`--protected-input=PATH` arguments keep scratch outside selected source and
+runtime inputs. `--require-queued-build` preserves queue admission and FASTBuild
+completion checks. Qt recipes also pass `--check-qt-runtime` to check the indexed
+QtCore closure, attribution and hashes, and `--check-staged-repair` to exercise
+repair of damaged or missing staged resources.
 
 ## Exporting a package
 
@@ -504,15 +511,19 @@ which is valid before and after its `project()`.
   own, the package's subdirectory when embedded.
 - `logonomic_cli_addon_add_package(<target> <id> <out> ADAPTER <target>
   [HELPERS <targets>...] [INDEX_ARGUMENTS <arguments>...]
-  [CAPABILITIES_DIRECTORY <absolute-directory>] [PROJECT_LICENSE <file>])` assembles one standard
+  [CAPABILITIES_DIRECTORY <absolute-directory>] [PROJECT_LICENSE <file>]
+  [FINALIZE_COMMAND <command>...] [FINALIZE_DEPENDS <file-or-target>...])` assembles one standard
   native package per project and returns its directory. The caller configures
   `generated/logonomic-cli-addon.json` first. The recipe tracks and copies all
   files under `package/{assets,capabilities,provenance,notices}`, copies the
   adapter and helpers using each target name plus `CMAKE_EXECUTABLE_SUFFIX`,
   and indexes the final bytes with the supplied indexer arguments. It creates
   the assembly target and uses the directory/install helpers for the same
-  standalone or embedded behavior. Providers needing extra runtime deployment
-  stages keep those stages explicit and use the lower-level helpers.
+  standalone or embedded behavior. A provider with its own runtime closure can
+  supply `FINALIZE_COMMAND` and `FINALIZE_DEPENDS` to retain that deployment and
+  indexing command after the shared recipe copies all inputs. This complete
+  command must write `package.files.json` and replaces the default runtime and
+  index stages, including `INDEX_ARGUMENTS`; the two options cannot be combined.
   `CAPABILITIES_DIRECTORY` optionally replaces `package/capabilities` with an
   existing absolute directory, prepared before this function is called. A caller
   can use `configure_file` to generate platform-specific sidecars in its binary

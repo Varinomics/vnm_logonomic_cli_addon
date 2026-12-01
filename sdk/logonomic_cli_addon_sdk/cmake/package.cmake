@@ -172,15 +172,23 @@ endfunction()
 #
 # logonomic_cli_addon_add_package(<target> <package_id> <out_directory>
 #     ADAPTER <target> [HELPERS <targets>...] [INDEX_ARGUMENTS <arguments>...]
-#     [CAPABILITIES_DIRECTORY <absolute-directory>] [PROJECT_LICENSE <file>])
+#     [CAPABILITIES_DIRECTORY <absolute-directory>] [PROJECT_LICENSE <file>]
+#     [FINALIZE_COMMAND <command>...] [FINALIZE_DEPENDS <file-or-target>...])
 # PROJECT_LICENSE copies that file to notices/LICENSE before indexing. Relative
 # paths are resolved in the calling source directory.
+# FINALIZE_COMMAND replaces the runtime-deployment and indexing commands after
+# all inputs are copied. The caller must deploy its runtime and write the index.
 function(logonomic_cli_addon_add_package target package_id out_directory)
-    cmake_parse_arguments(PARSE_ARGV 3 ARG "" "ADAPTER;CAPABILITIES_DIRECTORY;PROJECT_LICENSE" "HELPERS;INDEX_ARGUMENTS")
+    cmake_parse_arguments(PARSE_ARGV 3 ARG "" "ADAPTER;CAPABILITIES_DIRECTORY;PROJECT_LICENSE"
+        "HELPERS;INDEX_ARGUMENTS;FINALIZE_COMMAND;FINALIZE_DEPENDS")
     if(ARG_UNPARSED_ARGUMENTS OR ARG_KEYWORDS_MISSING_VALUES OR
        NOT DEFINED ARG_ADAPTER OR ARG_ADAPTER STREQUAL "")
         message(FATAL_ERROR
             "logonomic_cli_addon_add_package requires ADAPTER and complete named arguments.")
+    endif()
+    if((DEFINED ARG_FINALIZE_DEPENDS AND NOT DEFINED ARG_FINALIZE_COMMAND) OR
+       (DEFINED ARG_FINALIZE_COMMAND AND DEFINED ARG_INDEX_ARGUMENTS))
+        message(FATAL_ERROR "FINALIZE_DEPENDS requires FINALIZE_COMMAND, which replaces INDEX_ARGUMENTS.")
     endif()
     set(capabilities_directory "${CMAKE_CURRENT_SOURCE_DIR}/package/capabilities")
     if(DEFINED ARG_CAPABILITIES_DIRECTORY)
@@ -191,13 +199,19 @@ function(logonomic_cli_addon_add_package target package_id out_directory)
         set(capabilities_directory "${ARG_CAPABILITIES_DIRECTORY}")
     endif()
     logonomic_cli_addon_package_directory("${package_id}" package_directory)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(DEFINED ARG_FINALIZE_COMMAND)
+        set(package_index_command ${ARG_FINALIZE_COMMAND})
+        set(package_index_dependencies ${ARG_FINALIZE_DEPENDS})
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         logonomic_cli_addon_package_indexer(package_index_command package_index_dependencies
             LINUX_RUNTIME CONTROLLED_TARGETS ${ARG_ADAPTER} ${ARG_HELPERS})
     else()
         logonomic_cli_addon_package_indexer(package_index_command package_index_dependencies)
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    if(NOT DEFINED ARG_FINALIZE_COMMAND)
+        list(APPEND package_index_command "${package_directory}" ${ARG_INDEX_ARGUMENTS})
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT DEFINED ARG_FINALIZE_COMMAND)
         # Build ownership is independent of any third-party code linked into
         # the adapter or helpers. Record the actual targets before indexing.
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
@@ -286,12 +300,12 @@ function(logonomic_cli_addon_add_package target package_id out_directory)
             COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:${helper}>"
                 "${package_directory}/helpers/${helper}${CMAKE_EXECUTABLE_SUFFIX}")
     endforeach()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT DEFINED ARG_FINALIZE_COMMAND)
         add_custom_command(OUTPUT "${package_directory}/package.files.json" APPEND
             COMMAND "${Python3_EXECUTABLE}" -B "${macos_deployer}" ${macos_arguments})
     endif()
     add_custom_command(OUTPUT "${package_directory}/package.files.json" APPEND
-        COMMAND ${package_index_command} "${package_directory}" ${ARG_INDEX_ARGUMENTS})
+        COMMAND ${package_index_command})
     add_custom_target(${target} ALL DEPENDS "${package_directory}/package.files.json")
     if(CMAKE_GENERATOR STREQUAL "FASTBuild")
         add_dependencies(${target} ${target}_inputs)
