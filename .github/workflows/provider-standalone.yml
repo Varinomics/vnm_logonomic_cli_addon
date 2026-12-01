@@ -25,7 +25,8 @@ jobs:
     timeout-minutes: 60
     env:
       PROVIDER: ${{ inputs.provider }}
-      PLATFORM: ${{ matrix.platform }}
+      # vcvarsall sets Platform in the case-insensitive Windows environment.
+      LOGONOMIC_PROVIDER_PLATFORM: ${{ matrix.platform }}
       SCCACHE_GHA_ENABLED: 'true'
       SCCACHE_GHA_VERSION: public-provider-1
     steps:
@@ -87,7 +88,7 @@ jobs:
         shell: pwsh
         run: |
           $python = if ($IsWindows) { 'python' } else { 'python3' }
-          & $python provider/.github/scripts/prepare_ci.py --workspace "$PWD" --platform "$env:PLATFORM" --output provider-configure.json
+          & $python provider/.github/scripts/prepare_ci.py --workspace "$PWD" --platform "$env:LOGONOMIC_PROVIDER_PLATFORM" --output provider-configure.json
 
       - name: Build, test and validate the installed package
         shell: pwsh
@@ -111,4 +112,4 @@ jobs:
           cmake --build build --parallel 2
           ctest --test-dir build -R "^$([regex]::Escape($env:PROVIDER))_" --no-tests=error --output-on-failure --parallel 2
           cmake --install build --prefix "$PWD/exported"
-          & ./build/sdk/logonomic_cli_addon_validate "exported/logonomic.cli.$env:PROVIDER" --platform "$env:PLATFORM"
+          & ./build/sdk/logonomic_cli_addon_validate "exported/logonomic.cli.$env:PROVIDER" --platform "$env:LOGONOMIC_PROVIDER_PLATFORM"
