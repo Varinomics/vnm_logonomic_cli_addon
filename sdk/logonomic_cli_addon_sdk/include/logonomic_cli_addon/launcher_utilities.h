@@ -72,6 +72,9 @@ std::optional<Launcher_invocation> literal_launcher_invocation(
     std::optional<std::span<const std::string>> host_argv = std::nullopt);
 
 bool is_semantic_version(std::string_view value);
+// The minimum is a stable version with nonnegative numeric components.
+// An equal-core prerelease is lower; build metadata does not affect precedence.
+bool version_is_at_least(std::string_view version, int major, int minor, int patch);
 // Labels are literal, case-insensitive names. Labelled versions take precedence
 // over other lines; a lone unlabelled version may have a leading v or V.
 // nullopt rejects invalid UTF-8, NUL, output over 64 KiB or conflicting labelled

@@ -308,6 +308,34 @@ bool is_semantic_version(std::string_view value)
     return std::regex_match(value.begin(), value.end(), pattern);
 }
 
+bool version_is_at_least(std::string_view version, int major, int minor, int patch)
+{
+    if (!is_semantic_version(version)) {
+        return false;
+    }
+    std::array<std::string_view, 3> components;
+    auto remaining = version.substr(0, version.find_first_of("-+"));
+    for (auto& component : components) {
+        const auto separator = remaining.find('.');
+        component = remaining.substr(0, separator);
+        if (separator != std::string_view::npos) {
+            remaining.remove_prefix(separator + 1);
+        }
+    }
+    const std::array minima{major, minor, patch};
+    for (std::size_t index = 0; index < minima.size(); ++index) {
+        const auto minimum = std::to_string(minima[index]);
+        if (components[index].size() != minimum.size()) {
+            return components[index].size() > minimum.size();
+        }
+        if (components[index] != minimum) {
+            return components[index] > minimum;
+        }
+    }
+    const auto suffix = version.find_first_of("-+");
+    return suffix == std::string_view::npos || version[suffix] != '-';
+}
+
 std::optional<std::string> parse_version_stream(
     std::string_view value, std::span<const std::string_view> labels,
     Launcher_whitespace whitespace)

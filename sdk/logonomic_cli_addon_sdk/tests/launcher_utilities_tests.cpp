@@ -403,6 +403,18 @@ void primitives(const fs::path& executable, const fs::path& root)
     for (const std::string_view version : {"v1.2.3", "1.02.3", "1.2", "1.2.3-01", "1.2.3+", "1.2.3 "}) {
         require(!addon::is_semantic_version(version), "malformed semantic version");
     }
+    require(addon::version_is_at_least("1.18.25", 1, 18, 25), "stable minimum admitted");
+    require(addon::version_is_at_least("2.0.0-preview.1", 1, 18, 25), "higher core prerelease admitted");
+    require(addon::version_is_at_least("1.18.25+build.7", 1, 18, 25), "build metadata does not lower version");
+    require(!addon::version_is_at_least("1.18.25-rc.1", 1, 18, 25), "minimum prerelease refused");
+    require(!addon::version_is_at_least("1.18.24", 1, 18, 25), "lower patch refused");
+    require(!addon::version_is_at_least("1.17.999", 1, 18, 25), "lower minor refused");
+    require(!addon::version_is_at_least("0.99.999", 1, 18, 25), "lower major refused");
+    require(!addon::version_is_at_least("1.018.25", 1, 18, 25), "invalid semantic version refused");
+    require(addon::version_is_at_least("99999999999999999999.0.0", 1, 18, 25),
+        "large major component does not overflow");
+    require(addon::version_is_at_least("1.18.99999999999999999999", 1, 18, 25),
+        "large patch component does not overflow");
     constexpr std::string_view labels[] = {"Tool CLI", "tool"};
     const std::vector<std::pair<std::string, std::optional<std::string>>> version_cases{
         {"tool 1.2.3",                            "1.2.3"},
