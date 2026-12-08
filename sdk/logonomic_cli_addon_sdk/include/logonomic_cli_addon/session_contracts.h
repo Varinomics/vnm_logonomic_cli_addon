@@ -102,6 +102,7 @@ struct Session_launch_context
     std::optional<Launch_environment>      launch_environment;
     std::optional<Codex_invocation_request> codex_invocation = std::nullopt;
     std::optional<Session_wake_offer> session_wake = std::nullopt;
+    std::optional<Session_chat_offer> session_chat = std::nullopt;
     std::optional<Terminal_identity_offer> terminal_identity = std::nullopt;
 };
 

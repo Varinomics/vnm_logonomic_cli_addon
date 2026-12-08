@@ -3,6 +3,7 @@
 #include "logonomic_cli_addon/capability_ids.h"
 #include "logonomic_cli_addon/ids.h"
 #include "logonomic_cli_addon/session_wake.h"
+#include "logonomic_cli_addon/session_chat.h"
 
 #include <algorithm>
 
@@ -131,18 +132,22 @@ void Transcript_recorder::retain_session_wake_strings(const Json_value& value)
 void Transcript_recorder::collect_session_wake_bindings(const Json_value& value)
 {
     if (value.is_object()) {
-        if (const auto* preparation = value.find(k_session_wake_member)) {
-            if (const auto* binding = preparation->find("binding")) {
-                retain_session_wake_strings(*binding);
+        for (const char* member : {k_session_wake_member, k_session_chat_member}) {
+            if (const auto* preparation = value.find(member)) {
+                if (const auto* binding = preparation->find("binding")) retain_session_wake_strings(*binding);
             }
         }
         const auto* capability = value.find("capability_id");
         const auto* payload    = value.find("payload");
         if (capability != nullptr && capability->is_string() &&
-            capability->as_string() == k_session_wake_capability_id && payload != nullptr)
+            (capability->as_string() == k_session_wake_capability_id ||
+                capability->as_string() == k_session_chat_capability_id) && payload != nullptr)
         {
             if (const auto* binding = payload->find("binding")) {
                 retain_session_wake_strings(*binding);
+            }
+            if (const auto* session = payload->find("session")) {
+                if (const auto* environment = session->find("launch_environment")) retain_session_wake_strings(*environment);
             }
         }
         for (const auto& member : value.as_object()) {
@@ -224,7 +229,13 @@ Json_value Transcript_recorder::normalize(
             const auto* capability = value.find("capability_id");
             const bool wake_invocation = capability != nullptr && capability->is_string() &&
                 capability->as_string() == k_session_wake_capability_id;
+            const bool chat_invocation = capability != nullptr && capability->is_string() &&
+                capability->as_string() == k_session_chat_capability_id;
             for (const Json_member& member : value.as_object()) {
+                if (member.name == k_session_chat_member || (chat_invocation && member.name == "payload")) {
+                    object.set(member.name, Json_value("<session-chat-private>"));
+                }
+                else
                 if (member.name == k_session_wake_member || (wake_invocation && member.name == "payload")) {
                     object.set(member.name, Json_value("<session-wake-private>"));
                 }

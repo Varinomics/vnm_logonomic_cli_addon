@@ -91,6 +91,8 @@ set(_logonomic_cli_addon_sdk_sources
     src/provider_event_diagnostic.cpp
     src/session_contracts.cpp
     src/session_wake.cpp
+    src/session_chat.cpp
+    src/session_chat_channel.cpp
     src/terminal_identity.cpp
     src/startup_observer.cpp
     src/session_observation.cpp
@@ -248,6 +250,16 @@ if(LOGONOMIC_CLI_ADDON_SDK_BUILD_TESTS)
         add_test(NAME logonomic_cli_addon_launcher_utilities_tests
             COMMAND logonomic_cli_addon_launcher_utilities_tests)
         set_tests_properties(logonomic_cli_addon_launcher_utilities_tests PROPERTIES TIMEOUT 60)
+    endif()
+
+    add_executable(logonomic_cli_addon_session_chat_tests tests/session_chat_tests.cpp)
+    target_link_libraries(logonomic_cli_addon_session_chat_tests PRIVATE logonomic_cli_addon_sdk::sdk)
+    logonomic_cli_addon_sdk_configure_target(logonomic_cli_addon_session_chat_tests)
+    if(_logonomic_cli_addon_sdk_top_level)
+        add_test(NAME logonomic_cli_addon_session_chat_tests COMMAND logonomic_cli_addon_session_chat_tests)
+        set_tests_properties(logonomic_cli_addon_session_chat_tests PROPERTIES TIMEOUT 15)
+        add_test(NAME logonomic_cli_addon_session_chat_idle_tests COMMAND logonomic_cli_addon_session_chat_tests --idle-window)
+        set_tests_properties(logonomic_cli_addon_session_chat_idle_tests PROPERTIES TIMEOUT 70)
     endif()
 
     add_executable(logonomic_cli_addon_sdk_tests

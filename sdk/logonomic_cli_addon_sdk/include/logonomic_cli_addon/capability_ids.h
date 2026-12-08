@@ -73,6 +73,9 @@ inline constexpr const char* k_terminal_codex_invocation_capability_id = "termin
 inline constexpr std::uint16_t k_terminal_codex_invocation_version = 1;
 inline constexpr const char* k_session_wake_capability_id = "session-wake";
 inline constexpr std::uint16_t k_session_wake_version = 1;
+
+inline constexpr const char* k_session_chat_capability_id = "session-chat";
+inline constexpr std::uint16_t k_session_chat_version = 1;
 inline constexpr const char* k_terminal_identity_capability_id = "terminal-identity";
 inline constexpr std::uint16_t k_terminal_identity_version = 1;
 inline constexpr const char* k_conversation_export_capability_id = "conversation-export";

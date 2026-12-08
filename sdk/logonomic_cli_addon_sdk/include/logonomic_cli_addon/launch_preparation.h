@@ -6,6 +6,7 @@
 #include "logonomic_cli_addon/launcher_discovery.h"
 #include "logonomic_cli_addon/profile_storage.h"
 #include "logonomic_cli_addon/session_wake.h"
+#include "logonomic_cli_addon/session_chat.h"
 #include "logonomic_cli_addon/terminal_identity.h"
 
 #include <cstddef>
@@ -95,6 +96,7 @@ struct Prepare_request
     std::optional<Initial_prompt_request>  initial_prompt = std::nullopt;     // version 3 only
     std::optional<Codex_invocation_request> codex_invocation = std::nullopt;
     std::optional<Session_wake_offer> session_wake = std::nullopt;
+    std::optional<Session_chat_offer> session_chat = std::nullopt;
     std::optional<Terminal_identity_offer> terminal_identity = std::nullopt;
 };
 
@@ -134,6 +136,7 @@ struct Launch_patch
     std::optional<Initial_prompt_acknowledgment> initial_prompt = std::nullopt;   // version 3 only
     std::optional<Codex_invocation> codex_invocation = std::nullopt;
     std::optional<Session_wake_preparation> session_wake = std::nullopt;
+    std::optional<Session_chat_preparation> session_chat = std::nullopt;
     std::optional<Terminal_identity_preparation> terminal_identity = std::nullopt;
 };
 

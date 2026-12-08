@@ -300,6 +300,9 @@ Json_value encode_prepare_request(const Prepare_request& request, std::uint16_t 
     if (request.session_wake) {
         payload.set(k_session_wake_member, encode_session_wake_offer(*request.session_wake));
     }
+    if (request.session_chat) {
+        payload.set(k_session_chat_member, encode_session_chat_offer(*request.session_chat));
+    }
     if (request.terminal_identity) {
         payload.set(k_terminal_identity_member, encode_terminal_identity_offer(*request.terminal_identity));
     }
@@ -320,6 +323,7 @@ std::optional<Prepare_request> decode_prepare_request(
     Json_value members = payload;
     members.erase(k_codex_invocation_member);
     members.erase(k_session_wake_member);
+    members.erase(k_session_chat_member);
     members.erase(k_terminal_identity_member);
     members.erase("launch_environment");
     members.erase("launcher_argv");
@@ -436,6 +440,9 @@ std::optional<Prepare_request> decode_prepare_request(
     if (const auto* wake = payload.find(k_session_wake_member)) {
         request.session_wake = decode_session_wake_offer(*wake, nullptr);
     }
+    if (const auto* chat = payload.find(k_session_chat_member)) {
+        request.session_chat = decode_session_chat_offer(*chat, nullptr);
+    }
     if (const auto* identity = payload.find(k_terminal_identity_member)) {
         request.terminal_identity = decode_terminal_identity_offer(*identity, out_failure);
         if (!request.terminal_identity) return std::nullopt;
@@ -462,7 +469,7 @@ std::optional<Launch_patch> decode_fields(const Json_value& payload, Contract_fa
     const std::optional<std::string> unexpected =
         strict::unexpected_member(payload, {
             "environment", "working_directory", k_profile_storage_member, k_account_context_member,
-            k_codex_invocation_member, k_session_wake_member, k_terminal_identity_member});
+            k_codex_invocation_member, k_session_wake_member, k_session_chat_member, k_terminal_identity_member});
     if (unexpected.has_value()) {
         return patch_defect(out_failure, "unexpected member " + *unexpected);
     }
@@ -532,6 +539,9 @@ std::optional<Launch_patch> decode_fields(const Json_value& payload, Contract_fa
     if (const auto* wake = payload.find(k_session_wake_member)) {
         patch.session_wake = decode_session_wake_preparation(*wake, nullptr);
     }
+    if (const auto* chat = payload.find(k_session_chat_member)) {
+        patch.session_chat = decode_session_chat_preparation(*chat, nullptr);
+    }
     if (const auto* identity = payload.find(k_terminal_identity_member)) {
         patch.terminal_identity = decode_terminal_identity_preparation(*identity, out_failure);
         if (!patch.terminal_identity) return std::nullopt;
@@ -567,6 +577,9 @@ Json_value encode_fields(const Launch_patch& patch)
     }
     if (patch.session_wake) {
         payload.set(k_session_wake_member, encode_session_wake_preparation(*patch.session_wake));
+    }
+    if (patch.session_chat) {
+        payload.set(k_session_chat_member, encode_session_chat_preparation(*patch.session_chat));
     }
     if (patch.terminal_identity) {
         payload.set(k_terminal_identity_member, encode_terminal_identity_preparation(*patch.terminal_identity));

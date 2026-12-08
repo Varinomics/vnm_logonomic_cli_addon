@@ -1882,7 +1882,7 @@ std::optional<Json_value> decode_resume_record(const Json_value& value, Contract
 Json_value encode_resume_inspect_request(const Resume_inspect_request& request)
 {
     if (!request.context.launch_environment || !request.context.declared_assets.empty() ||
-        request.context.codex_invocation || request.context.session_wake || request.context.terminal_identity)
+        request.context.codex_invocation || request.context.session_wake || request.context.session_chat || request.context.terminal_identity)
     {
         throw std::invalid_argument("inspect_resume requires a read-only resolved launch context");
     }
@@ -2039,6 +2039,9 @@ Json_value encode_resume_prepare_request(const Resume_prepare_request& request, 
     if (request.context.session_wake) {
         payload.set(k_session_wake_member, encode_session_wake_offer(*request.context.session_wake));
     }
+    if (request.context.session_chat) {
+        payload.set(k_session_chat_member, encode_session_chat_offer(*request.context.session_chat));
+    }
     if (request.context.terminal_identity) {
         payload.set(k_terminal_identity_member, encode_terminal_identity_offer(*request.context.terminal_identity));
     }
@@ -2064,7 +2067,7 @@ std::optional<Resume_prepare_request> decode_resume_prepare_request(
     const std::optional<std::string> unexpected = strict::unexpected_member(payload, {
         k_member_launcher, k_member_launcher_argv, k_member_working_directory, "title_instruction",
         k_member_declared_assets, k_profile_storage_member, k_account_context_member, "resume",
-        "launch_environment", "startup_observer", k_codex_invocation_member, k_session_wake_member,
+        "launch_environment", "startup_observer", k_codex_invocation_member, k_session_wake_member, k_session_chat_member,
         k_terminal_identity_member,
     });
     if (unexpected.has_value()) {
@@ -2074,6 +2077,9 @@ std::optional<Resume_prepare_request> decode_resume_prepare_request(
     Resume_prepare_request request;
     if (const auto* wake = payload.find(k_session_wake_member)) {
         request.context.session_wake = decode_session_wake_offer(*wake, nullptr);
+    }
+    if (const auto* chat = payload.find(k_session_chat_member)) {
+        request.context.session_chat = decode_session_chat_offer(*chat, nullptr);
     }
     if (const auto* identity = payload.find(k_terminal_identity_member)) {
         request.context.terminal_identity = decode_terminal_identity_offer(*identity, out_failure);
@@ -2135,6 +2141,9 @@ Json_value encode_resume_prepare_result(const Resume_prepare_result& result, std
     if (result.patch.session_wake) {
         payload.set(k_session_wake_member, *patch.find(k_session_wake_member));
     }
+    if (result.patch.session_chat) {
+        payload.set(k_session_chat_member, *patch.find(k_session_chat_member));
+    }
     if (result.patch.terminal_identity) {
         payload.set(k_terminal_identity_member, *patch.find(k_terminal_identity_member));
     }
@@ -2154,7 +2163,7 @@ std::optional<Resume_prepare_result> decode_resume_prepare_result(
     }
     const std::optional<std::string> unexpected = strict::unexpected_member(payload, {
         k_member_process, "environment", "acknowledgment", k_profile_storage_member, k_account_context_member,
-        "startup_observer", k_codex_invocation_member, k_session_wake_member, k_terminal_identity_member,
+        "startup_observer", k_codex_invocation_member, k_session_wake_member, k_session_chat_member, k_terminal_identity_member,
     });
     if (unexpected.has_value()) {
         report(out_failure, reason::k_unexpected_member, "prepare_resume." + *unexpected);
@@ -2190,6 +2199,9 @@ std::optional<Resume_prepare_result> decode_resume_prepare_result(
     }
     if (const auto* wake = payload.find(k_session_wake_member)) {
         patch_object.set(k_session_wake_member, *wake);
+    }
+    if (const auto* chat = payload.find(k_session_chat_member)) {
+        patch_object.set(k_session_chat_member, *chat);
     }
     if (const auto* identity = payload.find(k_terminal_identity_member)) {
         patch_object.set(k_terminal_identity_member, *identity);

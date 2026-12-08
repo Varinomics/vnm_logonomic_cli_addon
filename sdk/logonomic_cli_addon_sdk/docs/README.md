@@ -48,6 +48,8 @@ with optional [cost](quota_cost_1.md) and [failure details](quota_failure_1.md).
 and [startup observation](startup_observer_1.md). Conversation export covers
 [rendering a conversation](conversation_export_1.md) and
 [recording its prepared source](conversation_export_2.md).
+[Live session chat](session_chat_1.md) exposes native conversation events and
+safe human input for the original running process.
 
 **Run structured or delegated tasks.** Read [structured sessions](structured_session_3.md),
 [text-only authoring](authoring_session_1.md),
