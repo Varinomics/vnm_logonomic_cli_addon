@@ -272,6 +272,7 @@ struct Session_chat_channel::Impl
     struct Mutation
     {
         Sha256_digest digest;
+        std::uint64_t generation;
         std::optional<Session_chat_mutation_result> result;
     };
     struct Resource
@@ -356,8 +357,8 @@ struct Session_chat_channel::Impl
             if (auto refusal = admit()) {
                 return *refusal;
             }
-            mutations.emplace(request.operation_id, Mutation{digest, std::nullopt});
             admitted_generation = authority_generation;
+            mutations.emplace(request.operation_id, Mutation{digest, admitted_generation, std::nullopt});
         }
         Session_chat_mutation_result result;
         try {
@@ -433,6 +434,32 @@ bool Session_chat_channel::closed() const
 {
     const std::lock_guard lock(m_impl->mutex);
     return m_impl->closed;
+}
+
+std::optional<std::string> Session_chat_channel::unavailable_reason() const
+{
+    const std::lock_guard lock(m_impl->mutex);
+    if (m_impl->closed) {
+        return "session_chat_closed";
+    }
+    if (m_impl->resync_required) {
+        return m_impl->failure_reason;
+    }
+    return std::nullopt;
+}
+
+bool Session_chat_channel::dispatch_if_current(
+    const std::string& operation_id, const std::function<bool()>& write)
+{
+    auto& state = *m_impl;
+    const std::lock_guard lock(state.mutex);
+    const auto mutation = state.mutations.find(operation_id);
+    if (state.closed || state.resync_required || mutation == state.mutations.end() ||
+        mutation->second.result || mutation->second.generation != state.authority_generation)
+    {
+        return false;
+    }
+    return write();
 }
 
 bool Session_chat_channel::replace_records(Records records, Contract_failure* failure)

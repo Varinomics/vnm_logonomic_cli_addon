@@ -1,5 +1,7 @@
 #include "session_chat_native_fixture.h"
 
+#include "logonomic_cli_addon/session_chat_channel.h"
+
 #include <iostream>
 #include <map>
 #include <vector>
@@ -674,16 +676,98 @@ void fail_native_publication(Harness& h, const Snapshot& native, const std::stri
     throw std::runtime_error("invalid native publication did not retire public authority");
 }
 
+constexpr std::size_t k_observation_body_bytes = addon::k_max_session_chat_retained_bytes / 2 + 1024;
+
+void publish_coalesced_projection(Harness& h, bool earlier)
+{
+    auto changes = Json::array();
+    for (const std::string id : {"earlier", "later"}) {
+        Record record;
+        record.id         = id;
+        record.message_id = id;
+        record.role       = "assistant";
+        record.revision   = earlier ? 2 : 1;
+        if ((id == "earlier") == earlier) {
+            record.text.assign(k_observation_body_bytes, 'x');
+        }
+        auto block = wire_block(record, "text");
+        block.set("revision", Json(record.revision));
+        changes.push_back(upsert(std::move(block), id == "earlier" ? "" : "earlier"));
+    }
+    auto frame = Json::object();
+    frame.set("sequence", Json(++h.sequence));
+    frame.set("changes", std::move(changes));
+    frame.set("state", state());
+    h.watch.send(frame);
+}
+
+void prepare_observation_failure(Harness& h)
+{
+    h.open();
+    publish_coalesced_projection(h, false);
+    h.until([
+            &h
+        ]()
+        {
+            return h.projection.records.size() == 2 &&
+                h.projection.records.back().text.size() == k_observation_body_bytes;
+        });
+}
+
+void fail_native_observation(Harness& h)
+{
+    // Both native snapshots fit. Growing the earlier block before the later
+    // shrink is exposed exceeds the public projection bound inside observe.
+    publish_coalesced_projection(h, true);
+    h.failure("session_chat_resync_required");
+}
+
+void nonterminal_observation_failure_preserves_view()
+{
+    for (const bool cancel : {false, true}) {
+        Harness h;
+        h.open();
+        h.ready();
+        const auto cursor = cancel ? h.projection.cursor : stream_id + ":700";
+        Call observing(h.bridge, "observe", addon::encode_session_chat_observe_request({stream_id, cursor}));
+        if (cancel) {
+            observing.cancel();
+        }
+        const auto observed = observing.finish();
+        require(observed.status != addon::Result_status::SUCCESS &&
+            observed.reason == (cancel ? "session_chat_cancelled" : "session_chat_cursor_invalid"),
+            "nonterminal observe failure must preserve its own reason");
+        require(!h.watch.ready(false, 0ms), "one failed observe retired the native view");
+
+        Call submitting(h.bridge, "submit", addon::encode_session_chat_submit_request(submission()));
+        auto exchange = h.peer.accept();
+        authority(exchange.request(), "chat-submit");
+        exchange.send(result_frame(receipt()));
+        require(mutation(succeeded(submitting.finish())).disposition == Disposition::ACCEPTED,
+            "observe cancellation or cursor error must leave the selected conversation usable");
+        h.close();
+    }
+}
+
 void retirement_before_first_native_write()
 {
-    for (const std::string retirement : {"close", "reset", "invalidate", "failed_records", "failed_requests"}) {
+    for (const std::string retirement : {
+        "close", "reset", "invalidate", "failed_records", "failed_requests", "failed_observation"})
+    {
         Harness h;
         const auto native = snapshot();
-        load(h, native);
-        const auto operation = retirement == "close" ? "submit" : retirement == "reset" ? "respond" : "app_action";
-        const auto payload = retirement == "close" ? addon::encode_session_chat_submit_request(submission()) :
-            retirement == "reset" ? addon::encode_session_chat_respond_request(response()) :
-            addon::encode_session_chat_app_action_request(action());
+        if (retirement == "failed_observation") {
+            prepare_observation_failure(h);
+        }
+        else {
+            load(h, native);
+        }
+        const bool submitting = retirement == "close" || retirement == "failed_observation";
+        const auto operation = submitting ? "submit" : retirement == "reset" ? "respond" : "app_action";
+        const auto payload =
+            submitting            ? addon::encode_session_chat_submit_request(submission()) :
+            retirement == "reset" ? addon::encode_session_chat_respond_request(response())  :
+                                    addon::encode_session_chat_app_action_request(action());
         std::promise<void> entered, release;
         auto entered_future = entered.get_future();
         const auto released = release.get_future().share();
@@ -704,10 +788,21 @@ void retirement_before_first_native_write()
             "admitted mutation did not reach the pre-write native boundary");
         auto attempted = h.peer.accept();
         require(!attempted.ready(false, 0ms), "mutation wrote bytes before the held native boundary");
-        if (retirement == "close") h.close();
-        else if (retirement == "reset") reset(h);
-        else if (retirement == "failed_records" || retirement == "failed_requests")
+        if (retirement == "close") {
+            h.close();
+        }
+        else
+        if (retirement == "reset") {
+            reset(h);
+        }
+        else
+        if (retirement == "failed_observation") {
+            fail_native_observation(h);
+        }
+        else
+        if (retirement == "failed_records" || retirement == "failed_requests") {
             fail_native_publication(h, native, retirement);
+        }
         else {
             auto frame = json(R"({"changes":[],"unavailable":"native_fixture_retired"})");
             frame.set("sequence", Json(++h.sequence));
@@ -719,11 +814,15 @@ void retirement_before_first_native_write()
         // observation itself. Waiting for native watch EOF here would conceal
         // the former gap between publication failure and reader cleanup.
         release.set_value();
+        attempted.require_eof();
         const auto result = succeeded(invoking.finish());
         require(mutation(result).disposition == Disposition::UNAVAILABLE,
             "retirement before any native byte did not prevent mutation dispatch: " + retirement);
-        attempted.require_eof();
-        if (retirement == "failed_records" || retirement == "failed_requests") h.watch.require_eof();
+        if (retirement == "failed_records" || retirement == "failed_requests" ||
+            retirement == "failed_observation")
+        {
+            h.watch.require_eof();
+        }
         h.peer.require_no_exchange();
         if (retirement != "close") {
             require(call(h.bridge, operation, payload) == result,
@@ -868,10 +967,18 @@ void response_claims_and_widget_results()
 
 void accepted_receipt_survives_retirement()
 {
-    for (const std::string retirement : {"reset", "close", "failed_watch", "failed_records"}) {
+    for (const std::string retirement : {
+        "reset", "close", "failed_watch", "failed_records", "failed_observation"})
+    {
         Harness h;
         const auto native = snapshot();
-        if (retirement == "failed_records") load(h, native);
+        if (retirement == "failed_observation") {
+            prepare_observation_failure(h);
+        }
+        else
+        if (retirement == "failed_records") {
+            load(h, native);
+        }
         else {
             h.open();
             h.ready();
@@ -881,9 +988,20 @@ void accepted_receipt_survives_retirement()
         auto exchange = h.peer.accept();
         authority(exchange.request(), "chat-submit");
         const bool closed = retirement == "close";
-        if (closed) h.close();
-        else if (retirement == "reset") reset(h);
-        else if (retirement == "failed_records") {
+        if (closed) {
+            h.close();
+        }
+        else
+        if (retirement == "reset") {
+            reset(h);
+        }
+        else
+        if (retirement == "failed_observation") {
+            fail_native_observation(h);
+            h.watch.require_eof();
+        }
+        else
+        if (retirement == "failed_records") {
             fail_native_publication(h, native, retirement);
             h.watch.require_eof();
         }
@@ -997,6 +1115,7 @@ int main()
         withdrawal_reset_and_outstanding_read();
         ordered_request_withdrawal_in_one_frame();
         strict_native_watch_failure();
+        nonterminal_observation_failure_preserves_view();
         retirement_before_first_native_write();
         native_results_and_ledger();
         response_claims_and_widget_results();

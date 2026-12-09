@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,9 @@ public:
     const std::string& stream_id() const;
     bool closed() const;
 
+    /// Only terminal failure ends authority; cancellation and cursor errors do not.
+    std::optional<std::string> unavailable_reason() const;
+
     bool replace_records(std::vector<Session_chat_record> records,
         Contract_failure* out_failure = nullptr);
     bool replace_requests(std::vector<Session_chat_pending_request> requests,
@@ -82,6 +86,12 @@ public:
         const Session_chat_respond_request& request);
     Session_chat_mutation_result app_action(Invocation_context& context,
         const Session_chat_app_action_request& request);
+
+    /// Serialize a handler's first native write with every authority retirement,
+    /// including observe-side failure. The write must be nonblocking and must not
+    /// re-enter this channel. Once bytes are written, finish that original exchange
+    /// independently so its native receipt keeps its meaning after retirement.
+    bool dispatch_if_current(const std::string& operation_id, const std::function<bool()>& write);
 
     void close();
 

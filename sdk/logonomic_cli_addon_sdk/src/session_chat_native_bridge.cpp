@@ -162,8 +162,11 @@ struct Dispatch_authority
     const std::atomic_bool& stopped;
     const std::uint64_t& generation;
     std::uint64_t admitted_generation;
+    Session_chat_channel& channel;
+    std::string operation_id;
 
-    // Both checks and the first actual write use the same lock as retirement.
+    // Native view retirement holds mutex. The channel separately serializes
+    // first writes with authority loss discovered by its own publication/observe.
     bool current() const { return !stopped && generation == admitted_generation; }
 };
 
@@ -178,16 +181,34 @@ bool send(Socket& socket, const std::string& bytes, Clock::time_point deadline,
 #else
         constexpr int flags = MSG_NOSIGNAL;
 #endif
-        std::unique_lock<std::mutex> guard;
+        const auto write = [
+                &socket,
+                &bytes,
+                &offset,
+                &dispatched
+            ]()
+            {
+                const auto count = ::send(socket.get(), bytes.data() + offset,
+                    static_cast<int>(bytes.size() - offset), flags);
+                if (count <= 0) {
+                    return false;
+                }
+                dispatched = true;
+                offset += static_cast<std::size_t>(count);
+                return true;
+            };
         if (!dispatched && authority) {
-            guard = std::unique_lock(authority->mutex);
-            if (!authority->current()) return false;
+            const std::lock_guard guard(authority->mutex);
+            if (!authority->current() ||
+                !authority->channel.dispatch_if_current(authority->operation_id, write))
+            {
+                return false;
+            }
         }
-        const auto count = ::send(socket.get(), bytes.data() + offset,
-            static_cast<int>(bytes.size() - offset), flags);
-        if (count <= 0) return false;
-        dispatched = true;
-        offset += static_cast<std::size_t>(count);
+        else
+        if (!write()) {
+            return false;
+        }
     }
     return true;
 }
@@ -383,13 +404,13 @@ struct Stream : std::enable_shared_from_this<Stream>
     // Called with mutex held. In particular, a channel publication can retire
     // public authority before returning false; native first-write authority
     // must be retired before that same critical section is released.
-    void retire_source()
+    void retire_source(std::string reason = "native_chat_source_lost")
     {
         if (!stopped && result.available) {
             ++generation;
             stopped = true;
             result.available = false;
-            result.reason = "native_chat_source_lost";
+            result.reason = std::move(reason);
             result.input_available = false;
             result.input_reason = result.reason;
             channel->invalidate(result.reason);
@@ -512,10 +533,11 @@ struct Stream : std::enable_shared_from_this<Stream>
 
     Session_chat_mutation_result mutate(Invocation_context& context, const char* operation, Json request)
     {
-        // These private handlers are entered only through handle's captured
-        // Mutation_context; no provider/public channel API is changed.
+        // The captured native view also scopes result resources, independently
+        // of the channel's first-write authority and retained completion receipt.
         const auto admitted_generation = static_cast<const Mutation_context&>(context).generation;
-        const Dispatch_authority authority{mutex, stopped, generation, admitted_generation};
+        const Dispatch_authority authority{
+            mutex, stopped, generation, admitted_generation, *channel, text(request, "operation_id")};
         const auto exchanged = exchange(endpoint, operation, std::move(request), context, &authority);
         const auto* value = exchanged.response ? exchanged.response->find("result") : nullptr;
         const auto decoded = value ? decode_session_chat_mutation_result(*value, nullptr) : std::nullopt;
@@ -667,7 +689,7 @@ void Session_chat_native_bridge::handle(Invocation_context& context)
             if (existing != m_impl->streams.end()) {
                 stream = existing->second;
                 std::lock_guard state_guard(stream->mutex);
-                if (stream->key != key || !stream->opened || stream->channel->closed() ||
+                if (stream->key != key || !stream->opened || stream->channel->unavailable_reason() ||
                     stream->result.conversation_id != request->conversation_id) {
                     context.fail(Result_status::UNAVAILABLE, "session_chat_open_conflict");
                     return;
@@ -726,7 +748,20 @@ void Session_chat_native_bridge::handle(Invocation_context& context)
         const auto stream = m_impl->find(request->stream_id);
         if (!stream || !stream->opened) { context.fail(Result_status::UNAVAILABLE, "session_chat_closed"); return; }
         const auto result = stream->channel->observe(context, *request, &failure);
-        if (result) context.succeed(encode_session_chat_batch(*result)); else failed();
+        if (result) {
+            context.succeed(encode_session_chat_batch(*result));
+        }
+        else {
+            // Observation can exhaust its intermediate projection while every
+            // native snapshot is valid. The channel already fences first writes;
+            // end the watch as well without treating invocation cancellation or
+            // an invalid cursor as retirement of the selected conversation.
+            if (const auto reason = stream->channel->unavailable_reason()) {
+                const std::lock_guard guard(stream->mutex);
+                stream->retire_source(*reason);
+            }
+            failed();
+        }
         return;
     }
     if (call.operation == k_session_chat_submit_operation) {
