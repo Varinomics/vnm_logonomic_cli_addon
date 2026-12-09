@@ -10,26 +10,33 @@
 
 namespace logonomic::cli_addon {
 
-struct Conversation_message;
-
-/// Reuses a provider's normalized native message, never an exported document.
-std::vector<Session_chat_record> session_chat_records(
-    std::string_view message_id, const Conversation_message& message);
-
 inline constexpr std::size_t k_max_session_chat_retained_bytes = 8 * 1024 * 1024;
 inline constexpr std::size_t k_max_session_chat_retained_records = 16384;
 
-/// One exact native activation. This class has no native path, export operation
-/// or timer-driven read. Providers arm their source before the first capture,
-/// then publish complete canonical records or notify an actual source event.
+/// One immutable selected native conversation. Providers acquire native events;
+/// this channel owns bounded publication, resources and mutation replay.
 class Session_chat_channel
 {
 public:
-    using Submit_handler = std::function<Session_chat_submit_result(
+    using Submit_handler = std::function<Session_chat_mutation_result(
         Invocation_context&, const Session_chat_submit_request&)>;
+    using Respond_handler = std::function<Session_chat_mutation_result(
+        Invocation_context&, const Session_chat_respond_request&)>;
+    using App_action_handler = std::function<Session_chat_mutation_result(
+        Invocation_context&, const Session_chat_app_action_request&)>;
+    using Resource_reader = std::function<std::optional<std::string>(
+        Invocation_context&, std::uint64_t offset, std::uint32_t max_bytes)>;
     using Refresh_handler = std::function<void()>;
 
-    explicit Session_chat_channel(std::string stream_id, Submit_handler submit = {});
+    struct Handlers
+    {
+        Submit_handler submit = {};
+        Respond_handler respond = {};
+        App_action_handler app_action = {};
+    };
+
+    explicit Session_chat_channel(std::string stream_id);
+    Session_chat_channel(std::string stream_id, Handlers handlers);
     ~Session_chat_channel();
     Session_chat_channel(const Session_chat_channel&) = delete;
     Session_chat_channel& operator=(const Session_chat_channel&) = delete;
@@ -37,33 +44,45 @@ public:
     const std::string& stream_id() const;
     bool closed() const;
 
-    /// Coalesces unseen native state. false means invalid native records or a
-    /// finite state boundary was exceeded; observes report explicit resync.
-    bool replace_records(std::vector<Session_chat_record> records, bool reset = false,
+    bool replace_records(std::vector<Session_chat_record> records,
         Contract_failure* out_failure = nullptr);
+    bool replace_requests(std::vector<Session_chat_pending_request> requests,
+        Contract_failure* out_failure = nullptr);
+    void set_features(std::vector<Session_chat_feature> features);
     void set_input_available(bool available, std::string reason = {});
+    void set_history_state(bool complete, Session_chat_history_coverage coverage);
 
-    /// Optional deferred acquisition: event callbacks only wake; observe calls
-    /// the provider refresh handler after an actual event, never on a timeout.
-    /// A notification during acquisition remains pending for another capture.
+    /// Reset retires all request, widget and resource authority. Register the new
+    /// immutable resources and publish the new records after this call.
+    void reset();
+
+    /// The declared size is charged even for lazy readers. Reusing an ID in one
+    /// stream is rejected; providers give each immutable revision a fresh ID.
+    bool add_resource(Session_chat_resource resource, std::string bytes,
+        Contract_failure* out_failure = nullptr);
+    bool add_resource(Session_chat_resource resource, Resource_reader reader,
+        Contract_failure* out_failure = nullptr);
+    Session_chat_read_resource_result read_resource(Invocation_context& context,
+        const Session_chat_read_resource_request& request);
+
+    /// Deferred acquisition runs only after a native event, never on a timeout.
     void set_refresh_handler(Refresh_handler refresh);
     void notify_source_changed();
     void invalidate(std::string reason = "session_chat_resync_required");
 
-    /// Only one active observe. A repeated unacknowledged input cursor replays
-    /// the same nonempty page. Empty responses never establish replay state.
-    /// Cancellation ends this window only; it does not close the channel.
+    /// One outstanding acknowledged page; repeated cursors replay that page.
     std::optional<Session_chat_batch> observe(Invocation_context& context,
         const Session_chat_observe_request& request, Contract_failure* out_failure);
 
-    /// At most one native dispatch per message id. The finite ledger refuses
-    /// new ids before dispatch when full. close does not rewrite an in-flight
-    /// submission's final outcome; the provider owns dispatch uncertainty.
-    Session_chat_submit_result submit(Invocation_context& context,
+    /// All mutations share one bounded ID/digest ledger. In-flight duplicates
+    /// return uncertain; close preserves outcomes admitted under the old identity.
+    Session_chat_mutation_result submit(Invocation_context& context,
         const Session_chat_submit_request& request);
+    Session_chat_mutation_result respond(Invocation_context& context,
+        const Session_chat_respond_request& request);
+    Session_chat_mutation_result app_action(Invocation_context& context,
+        const Session_chat_app_action_request& request);
 
-    /// Wakes observes; future submit calls are unavailable. The provider also
-    /// removes this stream from its registry and releases native interests.
     void close();
 
 private:

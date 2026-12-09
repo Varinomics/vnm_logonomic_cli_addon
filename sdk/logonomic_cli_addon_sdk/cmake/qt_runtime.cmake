@@ -7,16 +7,17 @@ include_guard(GLOBAL)
 # logonomic_cli_addon_add_qt_package(<target> <package_id> <out_directory>
 #     ADAPTER <target> [HELPERS <targets>...]
 #     [QTBASE_SOURCE <directory>] [RUNTIME_NOTICES <directory>]
+#     [QT_MODULES Network WebSockets] [QTWEBSOCKETS_SOURCE <directory>]
 #     [LINUX_RUNTIME_MATERIAL <file>] [PATCHELF <executable>]
 #     [EXTRA_FILES <source> <package-relative-destination>...]
 #     [OUT_RUNTIME_CHECK <out_command>] [OUT_QTBASE_SOURCE <out_directory>]
 #     [INDEX_ARGUMENTS <arguments>...])
 function(logonomic_cli_addon_add_qt_package target package_id out_directory)
     cmake_parse_arguments(PARSE_ARGV 3 ARG ""
-        "ADAPTER;QTBASE_SOURCE;RUNTIME_NOTICES;LINUX_RUNTIME_MATERIAL;PATCHELF;OUT_RUNTIME_CHECK;OUT_QTBASE_SOURCE"
-        "HELPERS;EXTRA_FILES;INDEX_ARGUMENTS")
+        "ADAPTER;QTBASE_SOURCE;QTWEBSOCKETS_SOURCE;RUNTIME_NOTICES;LINUX_RUNTIME_MATERIAL;PATCHELF;OUT_RUNTIME_CHECK;OUT_QTBASE_SOURCE"
+        "HELPERS;EXTRA_FILES;INDEX_ARGUMENTS;QT_MODULES")
     set(missing_arguments "${ARG_KEYWORDS_MISSING_VALUES}")
-    list(REMOVE_ITEM missing_arguments QTBASE_SOURCE RUNTIME_NOTICES LINUX_RUNTIME_MATERIAL PATCHELF)
+    list(REMOVE_ITEM missing_arguments QTBASE_SOURCE QTWEBSOCKETS_SOURCE RUNTIME_NOTICES LINUX_RUNTIME_MATERIAL PATCHELF)
     if(ARG_UNPARSED_ARGUMENTS OR missing_arguments OR NOT ARG_ADAPTER)
         message(FATAL_ERROR
             "logonomic_cli_addon_add_qt_package requires ADAPTER and complete named arguments.")
@@ -36,6 +37,14 @@ function(logonomic_cli_addon_add_qt_package target package_id out_directory)
     set(qt_runtime_directory "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
     set(qt_recipe_directory "${CMAKE_CURRENT_BINARY_DIR}/${target}")
     set(qtbase_source "${ARG_QTBASE_SOURCE}")
+    set(qtwebsockets_source "${ARG_QTWEBSOCKETS_SOURCE}")
+    set(qt_covered_modules Core)
+    foreach(module IN LISTS ARG_QT_MODULES)
+        if(NOT module MATCHES "^(Network|WebSockets)$" OR NOT TARGET "Qt6::${module}")
+            message(FATAL_ERROR "Unsupported or unavailable Qt package module: ${module}")
+        endif()
+        list(APPEND qt_covered_modules "${module}")
+    endforeach()
     set(runtime_notices_directory "${ARG_RUNTIME_NOTICES}")
     set(linux_runtime_material "${ARG_LINUX_RUNTIME_MATERIAL}")
     set(qt_index_arguments "${ARG_INDEX_ARGUMENTS}")
@@ -96,6 +105,33 @@ function(logonomic_cli_addon_add_qt_package target package_id out_directory)
         "${qtbase_source}/src/3rdparty/*qt_attribution*.json")
     file(GLOB qt_sbom_inputs "${qt_prefix}/sbom/qtbase-*.spdx")
     list(APPEND qt_notice_inputs ${qt_sbom_inputs})
+    if("WebSockets" IN_LIST ARG_QT_MODULES)
+        if(NOT qtwebsockets_source AND EXISTS "${qt_prefix}/../Src/qtwebsockets/LICENSES")
+            get_filename_component(qtwebsockets_source "${qt_prefix}/../Src/qtwebsockets" ABSOLUTE)
+        endif()
+        if(NOT qtwebsockets_source)
+            include(FetchContent)
+            FetchContent_Declare(logonomic_cli_addon_qtwebsockets_notices
+                GIT_REPOSITORY https://code.qt.io/qt/qtwebsockets.git
+                GIT_TAG "v${Qt6WebSockets_VERSION}" GIT_SHALLOW TRUE SOURCE_SUBDIR _notices_only)
+            FetchContent_MakeAvailable(logonomic_cli_addon_qtwebsockets_notices)
+            set(qtwebsockets_source "${logonomic_cli_addon_qtwebsockets_notices_SOURCE_DIR}")
+        endif()
+        file(STRINGS "${qtwebsockets_source}/.cmake.conf" websocket_source_version
+            REGEX [=[^set\(QT_REPO_MODULE_VERSION ]=])
+        if(NOT websocket_source_version MATCHES "\"${Qt6WebSockets_VERSION}\"" OR
+           NOT EXISTS "${qtwebsockets_source}/LICENSES/LGPL-3.0-only.txt")
+            message(FATAL_ERROR "QTWEBSOCKETS_SOURCE must describe the selected WebSockets runtime.")
+        endif()
+        file(GLOB_RECURSE websocket_notices CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+            "${qtwebsockets_source}/LICENSES/*.txt"
+            "${qtwebsockets_source}/src/3rdparty/*LICENSE*"
+            "${qtwebsockets_source}/src/3rdparty/*LICENCE*"
+            "${qtwebsockets_source}/src/3rdparty/*COPYING*"
+            "${qtwebsockets_source}/src/3rdparty/*qt_attribution*.json")
+        file(GLOB websocket_sbom "${qt_prefix}/sbom/qtwebsockets-*.spdx")
+        list(APPEND qt_notice_inputs ${websocket_notices} ${websocket_sbom})
+    endif()
     set(qt_runtime_search_dirs "$<TARGET_FILE_DIR:Qt6::Core>")
     set(qt_compiler_runtime_files "")
     set(qt_debug_runtime_files "")
@@ -151,7 +187,7 @@ function(logonomic_cli_addon_add_qt_package target package_id out_directory)
     set(qt_executable_relatives "adapter/$<TARGET_FILE_NAME:${ARG_ADAPTER}>")
     foreach(helper IN LISTS ARG_HELPERS)
         list(APPEND qt_executables "$<TARGET_FILE:${helper}>")
-        list(APPEND qt_executable_relatives "adapter/$<TARGET_FILE_NAME:${helper}>")
+        list(APPEND qt_executable_relatives "helpers/$<TARGET_FILE_NAME:${helper}>")
     endforeach()
     list(LENGTH qt_executables qt_executable_count)
     if(WIN32)
@@ -162,7 +198,7 @@ function(logonomic_cli_addon_add_qt_package target package_id out_directory)
                 CMAKE_CURRENT_SOURCE_DIR CMAKE_CURRENT_BINARY_DIR CMAKE_CXX_COMPILER
                 CMAKE_OBJDUMP CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND Python3_EXECUTABLE
                 qt_runtime_search_dirs qt_compiler_runtime_files qt_debug_runtime_files
-                qt_notice_inputs qtbase_source runtime_notices_directory qt_extra_copies)
+                qt_notice_inputs qtbase_source qtwebsockets_source runtime_notices_directory qt_extra_copies)
             string(REPLACE "\\" "/" ${path_variable} "${${path_variable}}")
         endforeach()
     endif()

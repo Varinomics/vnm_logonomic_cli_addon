@@ -108,7 +108,7 @@ class Preparation_tests(unittest.TestCase):
             retail.mkdir(parents=True)
             (retail / "Qt6CoreConfig.cmake").touch()
             (root / f"qt-{PREPARE.QT_VERSION}-win64_msvc2022_64.ready").write_text(
-                json.dumps({"aqt_source": AQT, "archives": ["qtbase"]}), encoding="utf-8")
+                json.dumps({"aqt_source": AQT, "archives": ["qtbase"], "modules": []}), encoding="utf-8")
             (root / f"qtbase-{PREPARE.QT_VERSION}").mkdir()
 
             def install(arguments, **options):
@@ -135,7 +135,7 @@ class Preparation_tests(unittest.TestCase):
     def test_a_kit_installed_by_another_aqt_source_or_archive_set_is_installed_again(self):
         stale_installations = (
             {"aqt_source": PREPARE.DEVELOPMENT_AQT, "archives": ["qtbase", "llvm"]},
-            {"aqt_source": AQT, "archives": ["qtbase"]},
+            {"aqt_source": AQT, "archives": ["qtbase"], "modules": []},
             None)
         for stale in stale_installations:
             with tempfile.TemporaryDirectory() as directory, self.subTest(stale=stale):
@@ -160,7 +160,7 @@ class Preparation_tests(unittest.TestCase):
                 self.assertEqual(len([call for call in commands.call_args_list if "install-qt" in call.args[0]]), 1)
                 self.assertFalse((kit / "bin/stale.dll").exists())
                 self.assertEqual(json.loads(marker.read_text(encoding="utf-8")),
-                                 {"aqt_source": AQT, "archives": ["qtbase", "llvm"]})
+                                 {"aqt_source": AQT, "archives": ["qtbase", "llvm"], "modules": []})
 
     def test_qt_installation_uses_the_selected_aqt_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -188,13 +188,13 @@ class Preparation_tests(unittest.TestCase):
             config.parent.mkdir(parents=True)
             config.touch()
             (root / f"qt-{PREPARE.QT_VERSION}-linux_gcc_64.ready").write_text(
-                json.dumps({"aqt_source": AQT, "archives": ["qtbase", "icu"]}), encoding="utf-8")
+                json.dumps({"aqt_source": AQT, "archives": ["qtbase", "icu"], "modules": []}), encoding="utf-8")
             notices = root / f"qtbase-{PREPARE.QT_VERSION}"
             notices.mkdir()
             with patch.object(PREPARE, "run") as run:
                 prefix, selected_notices = PREPARE.prepare_qt(root, "linux-x86_64", "gcc", AQT)
             self.assertEqual(prefix, root / "qt-linux_gcc_64" / PREPARE.QT_VERSION / "kit")
-            self.assertEqual(selected_notices, notices)
+            self.assertEqual(selected_notices, {"qtbase": notices})
             self.assertEqual(len(run.call_args_list), 1)
             self.assertIn("sparse-checkout", run.call_args.args[0])
 
@@ -246,7 +246,7 @@ class Preparation_tests(unittest.TestCase):
              patch.dict(os.environ, {"VARINOMICS_REPO_READ_TOKEN": token,
                                      "GITHUB_PATH": str(github_path)}), \
              patch.object(PREPARE, "dependency_sources", return_value=sources) as dependencies, \
-             patch.object(PREPARE, "prepare_qt", return_value=(root / "qt", root / "qtbase")) as qt:
+             patch.object(PREPARE, "prepare_qt", return_value=(root / "qt", {"qtbase": root / "qtbase"})) as qt:
             PREPARE.main("observation")
             self.assertNotIn("VARINOMICS_REPO_READ_TOKEN", os.environ)
         self.assertNotIn("private-read-token", output.read_text(encoding="utf-8"))
@@ -264,7 +264,7 @@ class Preparation_tests(unittest.TestCase):
             self.assertIn("-DVNM_FILESYSTEM_OBSERVATION_BUILD_TESTS=OFF", cmake_args)
             self.assertFalse(any(argument.startswith("-DCMAKE_EXE_LINKER_FLAGS_RELEASE=") for argument in cmake_args))
             self.assertIsNone(dependencies.call_args.args[2])
-            self.assertEqual(qt.call_args.args[2:], ("clang", PREPARE.DEVELOPMENT_AQT))
+            self.assertEqual(qt.call_args.args[2:], ("clang", PREPARE.DEVELOPMENT_AQT, ()))
 
     def test_llvm_mingw_callback_supplies_runtime_notices_and_records_its_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -285,11 +285,11 @@ class Preparation_tests(unittest.TestCase):
             self.assertIn("-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-Wl,--strip-all", cmake_args)
             self.assertEqual((notices / "libc++.dll.txt").read_bytes(), b"LLVM\n\n\nMinGW\n")
             self.assertEqual(dependencies.call_args.args[2], EXACT)
-            self.assertEqual(qt.call_args.args[2:], ("llvm-mingw", AQT))
+            self.assertEqual(qt.call_args.args[2:], ("llvm-mingw", AQT, ()))
             facts = json.loads(record.read_text(encoding="utf-8"))
             self.assertEqual(facts["schema_version"], 1)
             self.assertEqual(facts["toolchain"], "llvm-mingw")
-            self.assertEqual(facts["qt"], {"version": PREPARE.QT_VERSION, "architecture": "win64_llvm_mingw"})
+            self.assertEqual(facts["qt"], {"version": PREPARE.QT_VERSION, "architecture": "win64_llvm_mingw", "modules": []})
             self.assertEqual(facts["aqt_source"], AQT)
             self.assertEqual(facts["dependencies"], {name: {"repository": f"Varinomics/{name}",
                                                             "requested": EXACT[name], "revision": EXACT[name]}
@@ -314,7 +314,7 @@ class Preparation_tests(unittest.TestCase):
             icu_notice = root / "icu-LICENSE"
             icu_notice.write_text("ICU license")
             output = root / "material.json"
-            PREPARE.prepare_linux_runtime_material(prefix, notices, {icu: ("73.2", icu_notice)}, output)
+            PREPARE.prepare_linux_runtime_material(prefix, {"qtbase": notices}, {icu: ("73.2", icu_notice)}, output)
             facts = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(facts["schema_version"], 1)
             qt_row, icu_row = facts["inputs"]

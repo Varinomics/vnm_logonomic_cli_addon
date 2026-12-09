@@ -1,4 +1,4 @@
-"""Prepare QtCore and filesystem-observation inputs for a provider's CI callback.
+"""Prepare selected Qt modules and filesystem-observation inputs for provider CI.
 
 Development checks out the owned dependencies at master. A release passes the
 exact revisions it builds from with --revisions, and its selected aqtinstall
@@ -91,7 +91,7 @@ def qt_prefix(root):
     return candidates[0].parents[3]
 
 
-def prepare_qt(root, platform, toolchain, aqt_source):
+def prepare_qt(root, platform, toolchain, aqt_source, modules=()):
     host, architecture = qt_kit(platform, toolchain)
     # Each kit has its own root and marker, so a restored kit of another ABI
     # can never stand in for the selected one.
@@ -106,7 +106,7 @@ def prepare_qt(root, platform, toolchain, aqt_source):
         archives.append("llvm")
     # The marker names what installed the kit, so --record can state it and a
     # restored kit from another aqtinstall source or archive set is replaced.
-    installation = {"aqt_source": aqt_source, "archives": archives}
+    installation = {"aqt_source": aqt_source, "archives": archives, "modules": list(modules)}
     if not marker.is_file() or marker.read_text(encoding="utf-8") != json.dumps(installation):
         if qt_root.exists():
             shutil.rmtree(qt_root)
@@ -115,17 +115,21 @@ def prepare_qt(root, platform, toolchain, aqt_source):
              "--cache-dir", str(root / "pip-cache"), aqt_source])
         environment = os.environ.copy()
         environment["PYTHONPATH"] = str(tools)
+        module_args = ["--modules", *modules] if modules else []
         run([sys.executable, "-m", "aqt", "install-qt", host, "desktop", QT_VERSION,
-             architecture, "--outputdir", str(qt_root), "--archives", *archives], env=environment)
+             architecture, "--outputdir", str(qt_root), "--archives", *archives, *module_args], env=environment)
         qt_prefix(qt_root)
         marker.write_text(json.dumps(installation), encoding="utf-8")
     prefix = qt_prefix(qt_root)
-    notices = root / f"qtbase-{QT_VERSION}"
-    if not notices.exists():
-        run(["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse",
-             "--branch", f"v{QT_VERSION}", "https://github.com/qt/qtbase.git", str(notices)])
-    run(["git", "-C", str(notices), "sparse-checkout", "set", "LICENSES", "src/3rdparty"])
-    return prefix, notices
+    sources = {}
+    for module in ("qtbase", *modules):
+        notices = root / f"{module}-{QT_VERSION}"
+        if not notices.exists():
+            run(["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse",
+                 "--branch", f"v{QT_VERSION}", f"https://github.com/qt/{module}.git", str(notices)])
+        run(["git", "-C", str(notices), "sparse-checkout", "set", "LICENSES", "src/3rdparty"])
+        sources[module] = notices
+    return prefix, sources
 
 
 def prepare_llvm_runtime_notices(toolchain_root, destination):
@@ -160,13 +164,18 @@ def prepare_icu_notices(prefix, destination):
     return inputs
 
 
-def prepare_linux_runtime_material(prefix, qt_notices, icu_inputs, destination):
+def prepare_linux_runtime_material(prefix, qt_sources, icu_inputs, destination, network=False):
     # This route installs qtbase and ICU from Qt's selected online-installer
     # kit. Record those acquisition inputs explicitly, before package copying.
-    qt_core = (prefix / "lib/libQt6Core.so.6").resolve(strict=True)
-    selected = [(qt_core, "qtbase", QT_VERSION,
-                 f"https://code.qt.io/cgit/qt/qtbase.git/tag/?h=v{QT_VERSION}",
-                 qt_notices / "LICENSES/LGPL-3.0-only.txt")]
+    qt_libraries = [("Core", "qtbase")]
+    if network:
+        qt_libraries.append(("Network", "qtbase"))
+    if "qtwebsockets" in qt_sources:
+        qt_libraries.append(("WebSockets", "qtwebsockets"))
+    selected = [((prefix / f"lib/libQt6{name}.so.6").resolve(strict=True), archive, QT_VERSION,
+                 f"https://code.qt.io/cgit/qt/{archive}.git/tag/?h=v{QT_VERSION}",
+                 qt_sources[archive] / "LICENSES/LGPL-3.0-only.txt")
+                for name, archive in qt_libraries]
     for runtime, (version, notice) in sorted(icu_inputs.items()):
         release = version.replace(".", "-")
         selected.append((runtime, "icu", version,
@@ -205,16 +214,19 @@ def main(provider, arguments=None):
     prefix_name = provider.upper()
     root.mkdir(parents=True, exist_ok=True)
     sources = dependency_sources(root, token, revisions)
-    prefix, qt_notices = prepare_qt(root, args.platform, toolchain, args.aqt_source)
+    modules = ("qtwebsockets",) if provider == "codex" else ()
+    prefix, qt_sources = prepare_qt(root, args.platform, toolchain, args.aqt_source, modules)
     cmake_args = [
         f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}",
         f"-D{prefix_name}_OBSERVATION_SOURCE={sources['vnm_filesystem_observation']['path'].as_posix()}",
         f"-DFETCHCONTENT_SOURCE_DIR_VNM_QT_DISPATCH={sources['vnm_qt_dispatch']['path'].as_posix()}",
         f"-DFETCHCONTENT_SOURCE_DIR_VNM_CMAKE={sources['vnm_cmake']['path'].as_posix()}",
-        f"-D{prefix_name}_QTBASE_SOURCE={qt_notices.as_posix()}",
+        f"-D{prefix_name}_QTBASE_SOURCE={qt_sources['qtbase'].as_posix()}",
         "-DVNM_FILESYSTEM_OBSERVATION_BUILD_TESTS=OFF",
         "-DVNM_QT_DISPATCH_BUILD_TESTING=OFF",
     ]
+    if "qtwebsockets" in qt_sources:
+        cmake_args.append(f"-D{prefix_name}_QTWEBSOCKETS_SOURCE={qt_sources['qtwebsockets'].as_posix()}")
     if toolchain == "llvm-mingw":
         runtime_notices = root / "llvm-mingw-runtime-notices"
         prepare_llvm_runtime_notices(args.toolchain_root.resolve(strict=True), runtime_notices)
@@ -226,7 +238,7 @@ def main(provider, arguments=None):
         runtime_notices = root / "runtime-notices"
         icu_inputs = prepare_icu_notices(prefix, runtime_notices)
         material = root / "linux-runtime-material.json"
-        prepare_linux_runtime_material(prefix, qt_notices, icu_inputs, material)
+        prepare_linux_runtime_material(prefix, qt_sources, icu_inputs, material, network=provider == "codex")
         cmake_args.append(f"-D{prefix_name}_RUNTIME_NOTICES_DIRECTORY={runtime_notices.as_posix()}")
         cmake_args.append(f"-D{prefix_name}_LINUX_RUNTIME_MATERIAL={material.as_posix()}")
     with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as output:
@@ -235,7 +247,7 @@ def main(provider, arguments=None):
     if args.record:
         args.record.write_text(json.dumps({
             "schema_version": 1, "toolchain": toolchain,
-            "qt": {"version": QT_VERSION, "architecture": architecture}, "aqt_source": args.aqt_source,
+            "qt": {"version": QT_VERSION, "architecture": architecture, "modules": list(modules)}, "aqt_source": args.aqt_source,
             "dependencies": {name: {key: row[key] for key in ("repository", "requested", "revision")}
                              for name, row in sources.items()},
         }, indent=2) + "\n", encoding="utf-8")

@@ -2,10 +2,14 @@
 
 #include "logonomic_cli_addon/capability_ids.h"
 #include "logonomic_cli_addon/limits.h"
+#include "logonomic_cli_addon/session_contracts.h"
 
 #include "strict_json.h"
 
+#include <algorithm>
 #include <initializer_list>
+#include <iterator>
+#include <unordered_set>
 #include <string_view>
 #include <utility>
 
@@ -35,6 +39,9 @@ bool object_members(const Json_value& value, std::initializer_list<std::string_v
     }
     if (strict::unexpected_member(value, members)) {
         return fail(failure, reason::k_unexpected_member, "session chat object has an unexpected member");
+    }
+    if (serialize_json(value).size() > k_max_session_chat_batch_bytes) {
+        return fail(failure, reason::k_payload_too_large, "session chat value exceeds its wire bound");
     }
     return true;
 }
@@ -145,17 +152,18 @@ std::optional<Session_chat_target> decode_target_impl(const Json_value& payload,
     }
     Session_chat_target target;
     if (!text_member(*session, "provider_session_id", k_max_session_chat_identity_bytes,
-            false, target.provider_session_id, failure) ||
+            true, target.provider_session_id, failure) ||
         !text_member(*session, "working_directory", limits::k_max_working_directory_bytes,
             false, target.working_directory, failure) ||
         !text_member(*correlation, "transition_nonce", limits::k_transition_nonce_hex_chars,
-            false, target.correlation.transition_nonce, failure) ||
+            true, target.correlation.transition_nonce, failure) ||
         !read_binding(payload, target.binding, failure))
     {
         return std::nullopt;
     }
     if (!strict::integer_member(*correlation, "version", 1, 1) ||
-        !is_valid_transition_nonce_hex(target.correlation.transition_nonce))
+        (!target.correlation.transition_nonce.empty() &&
+            !is_valid_transition_nonce_hex(target.correlation.transition_nonce)))
     {
         fail(failure, reason::k_frame_violation, "session chat correlation is invalid");
         return std::nullopt;
@@ -271,20 +279,64 @@ std::optional<Session_chat_preparation> decode_session_chat_preparation(
 
 namespace {
 constexpr strict::Name_entry<Session_chat_phase> k_phases[] = {
-    {Session_chat_phase::UNKNOWN, "unknown"}, {Session_chat_phase::FINAL, "final"},
+    {Session_chat_phase::UNKNOWN,    "unknown"},
+    {Session_chat_phase::FINAL,      "final"},
     {Session_chat_phase::COMMENTARY, "commentary"},
 };
 constexpr strict::Name_entry<Session_chat_record_kind> k_record_kinds[] = {
-    {Session_chat_record_kind::TEXT, "text"}, {Session_chat_record_kind::REASONING, "reasoning"},
-    {Session_chat_record_kind::TOOL_CALL, "tool_call"}, {Session_chat_record_kind::TOOL_RESULT, "tool_result"},
-    {Session_chat_record_kind::ATTACHMENT, "attachment"},
+    {Session_chat_record_kind::TEXT,        "text"},
+    {Session_chat_record_kind::MARKDOWN,    "markdown"},
+    {Session_chat_record_kind::REASONING,   "reasoning"},
+    {Session_chat_record_kind::TOOL_CALL,   "tool_call"},
+    {Session_chat_record_kind::TOOL_RESULT, "tool_result"},
+    {Session_chat_record_kind::IMAGE,       "image"},
+    {Session_chat_record_kind::AUDIO,       "audio"},
+    {Session_chat_record_kind::VIDEO,       "video"},
+    {Session_chat_record_kind::FILE,        "file"},
+    {Session_chat_record_kind::WIDGET,      "widget"},
+};
+constexpr strict::Name_entry<Session_chat_record_state> k_record_states[] = {
+    {Session_chat_record_state::IN_PROGRESS, "in_progress"},
+    {Session_chat_record_state::COMPLETED,   "completed"},
+    {Session_chat_record_state::FAILED,      "failed"},
+    {Session_chat_record_state::CANCELLED,   "cancelled"},
+};
+constexpr strict::Name_entry<Session_chat_request_kind> k_request_kinds[] = {
+    {Session_chat_request_kind::APPROVAL, "approval"},
+    {Session_chat_request_kind::FORM,     "form"},
+    {Session_chat_request_kind::CHOICE,   "choice"},
+    {Session_chat_request_kind::URL,      "url"},
 };
 constexpr strict::Name_entry<Session_chat_change_kind> k_change_kinds[] = {
-    {Session_chat_change_kind::RESET, "reset"}, {Session_chat_change_kind::UPSERT, "upsert"},
-    {Session_chat_change_kind::APPEND_TEXT, "append_text"}, {Session_chat_change_kind::REMOVE, "remove"},
+    {Session_chat_change_kind::RESET,          "reset"},
+    {Session_chat_change_kind::UPSERT,         "upsert"},
+    {Session_chat_change_kind::APPEND_TEXT,    "append_text"},
+    {Session_chat_change_kind::REMOVE,         "remove"},
+    {Session_chat_change_kind::REQUEST_UPSERT, "request_upsert"},
+    {Session_chat_change_kind::REQUEST_REMOVE, "request_remove"},
+};
+constexpr strict::Name_entry<Session_chat_history_coverage> k_history_coverages[] = {
+    {Session_chat_history_coverage::COMPLETE,        "complete"},
+    {Session_chat_history_coverage::RETAINED_WINDOW, "retained_window"},
+};
+constexpr strict::Name_entry<Session_chat_input_kind> k_input_kinds[] = {
+    {Session_chat_input_kind::TEXT,  "text"},
+    {Session_chat_input_kind::IMAGE, "image"},
+    {Session_chat_input_kind::AUDIO, "audio"},
+    {Session_chat_input_kind::FILE,  "file"},
+};
+constexpr strict::Name_entry<Session_chat_response_kind> k_response_kinds[] = {
+    {Session_chat_response_kind::ANSWER, "answer"},
+    {Session_chat_response_kind::CANCEL, "cancel"},
+};
+constexpr std::string_view k_feature_ids[] = {
+    "text", "markdown", "reasoning", "tools", "image", "audio", "video", "file",
+    "input_text", "input_image", "input_audio", "input_file",
+    "approval", "form", "choice", "url", "resources", "widgets",
 };
 
-bool nonce_member(const Json_value& value, const char* name, std::string& result, Contract_failure* failure)
+bool nonce_member(const Json_value& value, const char* name,
+    std::string& result, Contract_failure* failure)
 {
     if (!text_member(value, name, 32, false, result, failure)) {
         return false;
@@ -293,7 +345,14 @@ bool nonce_member(const Json_value& value, const char* name, std::string& result
         fail(failure, reason::k_frame_violation, "session chat identity is not a lowercase hexadecimal nonce");
 }
 
-bool boolean_member(const Json_value& value, const char* name, bool& result, Contract_failure* failure)
+bool identity_member(const Json_value& value, const char* name,
+    std::string& result, Contract_failure* failure, bool allow_empty = false)
+{
+    return text_member(value, name, k_max_session_chat_identity_bytes, allow_empty, result, failure);
+}
+
+bool boolean_member(const Json_value& value, const char* name,
+    bool& result, Contract_failure* failure)
 {
     const auto* member = strict::member_of_type(value, name, Json_type::BOOLEAN);
     if (!member) {
@@ -303,14 +362,61 @@ bool boolean_member(const Json_value& value, const char* name, bool& result, Con
     return true;
 }
 
-bool input_readiness(const Json_value& value, bool& available, std::string& refusal, Contract_failure* failure)
+bool integer_member(const Json_value& value, const char* name,
+    std::uint64_t minimum, std::uint64_t maximum, std::uint64_t& result, Contract_failure* failure)
 {
-    if (!boolean_member(value, "input_available", available, failure)) {
+    auto number = strict::integer_member(value, name,
+        static_cast<std::int64_t>(minimum), static_cast<std::int64_t>(maximum));
+    if (!number) {
+        return fail(failure, reason::k_frame_violation, "session chat integer is outside its bound");
+    }
+    result = static_cast<std::uint64_t>(*number);
+    return true;
+}
+
+template <class Enum, std::size_t Size>
+bool enum_member(const Json_value& value, const char* member,
+    const strict::Name_entry<Enum> (&names)[Size], Enum& result, Contract_failure* failure)
+{
+    const auto* name = strict::string_member(value, member);
+    const auto decoded = name ? strict::value_of(names, *name) : std::nullopt;
+    if (!decoded) {
+        return fail(failure, reason::k_frame_violation, "session chat vocabulary is invalid");
+    }
+    result = *decoded;
+    return true;
+}
+
+bool data_member(const Json_value& value, const char* name,
+    Json_value& result, Contract_failure* failure, std::size_t maximum = k_max_session_chat_data_bytes)
+{
+    const auto* member = strict::member_of_type(value, name, Json_type::OBJECT);
+    if (!member) {
+        return fail(failure, reason::k_frame_violation, "session chat structured data is not an object");
+    }
+    const auto bytes = serialize_json(*member);
+    if (bytes.size() > maximum) {
+        return fail(failure, reason::k_payload_too_large, "session chat structured data requires a resource");
+    }
+    Json_parse_limits bounds;
+    bounds.max_bytes = maximum;
+    bounds.max_string_bytes = maximum;
+    if (!parse_json(bytes, bounds, nullptr)) {
+        return fail(failure, reason::k_frame_violation, "session chat structured data is invalid");
+    }
+    result = *member;
+    return true;
+}
+
+bool readiness(const Json_value& value, const char* flag, const char* reason_name,
+    bool& available, std::string& refusal, Contract_failure* failure)
+{
+    if (!boolean_member(value, flag, available, failure)) {
         return false;
     }
-    const auto* code = strict::string_member(value, "input_reason");
+    const auto* code = strict::string_member(value, reason_name);
     if (available) {
-        return value.find("input_reason") == nullptr ||
+        return value.find(reason_name) == nullptr ||
             fail(failure, reason::k_frame_violation, "available chat input cannot carry a refusal");
     }
     if (!code || !is_valid_reason_code(*code)) {
@@ -320,22 +426,91 @@ bool input_readiness(const Json_value& value, bool& available, std::string& refu
     return true;
 }
 
-void encode_input_readiness(Json_value& value, bool available, const std::string& reason)
+void encode_readiness(Json_value& value, const char* flag, const char* reason_name,
+    bool available, const std::string& reason)
 {
-    value.set("input_available", Json_value(available));
+    value.set(flag, Json_value(available));
     if (!available) {
-        value.set("input_reason", Json_value(reason));
+        value.set(reason_name, Json_value(reason));
     }
+}
+
+bool read_resource_member(const Json_value& value, const char* name,
+    std::optional<Session_chat_resource>& result, Contract_failure* failure)
+{
+    const auto* member = value.find(name);
+    if (!member) {
+        return true;
+    }
+    result = decode_session_chat_resource(*member, failure);
+    return result.has_value();
+}
+
+Json_value encode_features(const std::vector<Session_chat_feature>& features)
+{
+    auto result = Json_value::array();
+    for (const auto& feature : features) {
+        result.push_back(encode_session_chat_feature(feature));
+    }
+    return result;
+}
+
+bool read_features(const Json_value& value, std::vector<Session_chat_feature>& result,
+    Contract_failure* failure)
+{
+    const auto* features = strict::member_of_type(value, "features", Json_type::ARRAY);
+    if (!features || features->as_array().size() > std::size(k_feature_ids)) {
+        return fail(failure, reason::k_frame_violation, "session chat features are missing or exceed their bound");
+    }
+    std::unordered_set<std::string> ids;
+    for (const auto& feature : features->as_array()) {
+        auto decoded = decode_session_chat_feature(feature, failure);
+        if (!decoded) {
+            return false;
+        }
+        if (!ids.insert(decoded->id).second) {
+            return fail(failure, reason::k_frame_violation, "session chat feature is repeated");
+        }
+        result.push_back(std::move(*decoded));
+    }
+    return true;
+}
+
+bool mutation_identity(const Json_value& value, std::string& stream_id,
+    std::string& operation_id, Contract_failure* failure)
+{
+    return nonce_member(value, "stream_id", stream_id, failure) &&
+        nonce_member(value, "operation_id", operation_id, failure);
+}
+
+Json_value encode_mutation_identity(const std::string& stream_id, const std::string& operation_id)
+{
+    auto value = Json_value::object();
+    value.set("stream_id", Json_value(stream_id));
+    value.set("operation_id", Json_value(operation_id));
+    return value;
 }
 } // namespace
 
 const char* session_chat_phase_name(Session_chat_phase phase) { return strict::name_of(k_phases, phase); }
 const char* session_chat_record_kind_name(Session_chat_record_kind kind) { return strict::name_of(k_record_kinds, kind); }
+const char* session_chat_record_state_name(Session_chat_record_state state) { return strict::name_of(k_record_states, state); }
+const char* session_chat_request_kind_name(Session_chat_request_kind kind) { return strict::name_of(k_request_kinds, kind); }
 const char* session_chat_change_kind_name(Session_chat_change_kind kind) { return strict::name_of(k_change_kinds, kind); }
-const char* session_chat_disposition_name(Session_chat_disposition disposition) { return strict::name_of(k_dispositions, disposition); }
+const char* session_chat_history_coverage_name(Session_chat_history_coverage coverage)
+{
+    return strict::name_of(k_history_coverages, coverage);
+}
+const char* session_chat_input_kind_name(Session_chat_input_kind kind) { return strict::name_of(k_input_kinds, kind); }
+const char* session_chat_response_kind_name(Session_chat_response_kind kind) { return strict::name_of(k_response_kinds, kind); }
+const char* session_chat_disposition_name(Session_chat_disposition disposition)
+{
+    return strict::name_of(k_dispositions, disposition);
+}
 
 Json_value encode_session_chat_target(const Session_chat_target& target) { return encode_target_impl(target); }
-std::optional<Session_chat_target> decode_session_chat_target(const Json_value& payload, Contract_failure* failure)
+std::optional<Session_chat_target> decode_session_chat_target(
+    const Json_value& payload, Contract_failure* failure)
 {
     if (!object_members(payload, {"session", "correlation", "binding"}, failure)) {
         return std::nullopt;
@@ -343,37 +518,178 @@ std::optional<Session_chat_target> decode_session_chat_target(const Json_value& 
     return decode_target_impl(payload, failure);
 }
 
+Json_value encode_session_chat_feature(const Session_chat_feature& feature)
+{
+    auto value = Json_value::object();
+    value.set("id", Json_value(feature.id));
+    encode_readiness(value, "available", "reason", feature.available, feature.reason);
+    return value;
+}
+std::optional<Session_chat_feature> decode_session_chat_feature(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_feature result;
+    if (!object_members(payload, {"id", "available", "reason"}, failure) ||
+        !identity_member(payload, "id", result.id, failure) ||
+        !read_availability(payload, result.available, result.reason, failure))
+    {
+        return std::nullopt;
+    }
+    if (std::find(std::begin(k_feature_ids), std::end(k_feature_ids), result.id) == std::end(k_feature_ids)) {
+        fail(failure, reason::k_frame_violation, "session chat feature is unknown");
+        return std::nullopt;
+    }
+    return result;
+}
+
+Json_value encode_session_chat_resource(const Session_chat_resource& resource)
+{
+    auto value = Json_value::object();
+    value.set("id", Json_value(resource.id));
+    value.set("version", Json_value(resource.version));
+    value.set("mime_type", Json_value(resource.mime_type));
+    value.set("byte_length", Json_value(resource.byte_length));
+    return value;
+}
+std::optional<Session_chat_resource> decode_session_chat_resource(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_resource result;
+    if (!object_members(payload, {"id", "version", "mime_type", "byte_length"}, failure) ||
+        !identity_member(payload, "id", result.id, failure) ||
+        !identity_member(payload, "version", result.version, failure) ||
+        !text_member(payload, "mime_type", 256, false, result.mime_type, failure) ||
+        !integer_member(payload, "byte_length", 0, k_max_session_chat_resource_bytes,
+            result.byte_length, failure))
+    {
+        return std::nullopt;
+    }
+    if (result.mime_type.find('/') == std::string::npos ||
+        result.mime_type.find_first_of("\r\n") != std::string::npos)
+    {
+        fail(failure, reason::k_frame_violation, "session chat MIME type is invalid");
+        return std::nullopt;
+    }
+    return result;
+}
+
 Json_value encode_session_chat_record(const Session_chat_record& record)
 {
     auto result = Json_value::object();
     result.set("id", Json_value(record.id));
+    result.set("message_id", Json_value(record.message_id));
+    result.set("turn_id", Json_value(record.turn_id));
     result.set("role", Json_value(record.role));
     result.set("phase", Json_value(session_chat_phase_name(record.phase)));
     result.set("kind", Json_value(session_chat_record_kind_name(record.kind)));
+    result.set("state", Json_value(session_chat_record_state_name(record.state)));
+    result.set("revision", Json_value(record.revision));
     result.set("label", Json_value(record.label));
     result.set("text", Json_value(record.text));
+    result.set("tool_call_id", Json_value(record.tool_call_id));
+    result.set("data", record.data);
+    if (record.resource) {
+        result.set("resource", encode_session_chat_resource(*record.resource));
+    }
+    if (record.data_resource) {
+        result.set("data_resource", encode_session_chat_resource(*record.data_resource));
+    }
+    if (record.widget) {
+        auto widget = Json_value::object();
+        widget.set("id", Json_value(record.widget->id));
+        widget.set("tool_call_id", Json_value(record.widget->tool_call_id));
+        widget.set("resource", encode_session_chat_resource(record.widget->resource));
+        widget.set("data", record.widget->data);
+        result.set("widget", std::move(widget));
+    }
     return result;
 }
-std::optional<Session_chat_record> decode_session_chat_record(const Json_value& payload, Contract_failure* failure)
+std::optional<Session_chat_record> decode_session_chat_record(
+    const Json_value& payload, Contract_failure* failure)
 {
-    if (!object_members(payload, {"id", "role", "phase", "kind", "label", "text"}, failure)) {
-        return std::nullopt;
-    }
     Session_chat_record result;
-    const auto* phase_name = strict::string_member(payload, "phase");
-    const auto* kind_name = strict::string_member(payload, "kind");
-    const auto phase = phase_name ? strict::value_of(k_phases, *phase_name) : std::nullopt;
-    const auto kind = kind_name ? strict::value_of(k_record_kinds, *kind_name) : std::nullopt;
-    if (!phase || !kind) {
-        fail(failure, reason::k_frame_violation, "session chat record vocabulary is invalid");
-        return std::nullopt;
-    }
-    result.phase = *phase;
-    result.kind = *kind;
-    if (!text_member(payload, "id", k_max_session_chat_identity_bytes, false, result.id, failure) ||
+    if (!object_members(payload, {"id", "message_id", "turn_id", "role", "phase", "kind",
+            "state", "revision", "label", "text", "tool_call_id", "data", "resource",
+            "data_resource", "widget"}, failure) ||
+        !identity_member(payload, "id", result.id, failure) ||
+        !identity_member(payload, "message_id", result.message_id, failure) ||
+        !identity_member(payload, "turn_id", result.turn_id, failure, true) ||
+        !identity_member(payload, "tool_call_id", result.tool_call_id, failure, true) ||
         !text_member(payload, "role", k_max_session_chat_role_bytes, false, result.role, failure) ||
         !text_member(payload, "label", k_max_session_chat_label_bytes, true, result.label, failure) ||
-        !text_member(payload, "text", k_max_session_chat_text_chunk_bytes, true, result.text, failure))
+        !text_member(payload, "text", k_max_session_chat_text_chunk_bytes, true, result.text, failure) ||
+        !enum_member(payload, "phase", k_phases, result.phase, failure) ||
+        !enum_member(payload, "kind", k_record_kinds, result.kind, failure) ||
+        !enum_member(payload, "state", k_record_states, result.state, failure) ||
+        !integer_member(payload, "revision", 1, k_max_session_chat_revision, result.revision, failure) ||
+        !data_member(payload, "data", result.data, failure) ||
+        !read_resource_member(payload, "resource", result.resource, failure) ||
+        !read_resource_member(payload, "data_resource", result.data_resource, failure))
+    {
+        return std::nullopt;
+    }
+    if (const auto* widget = payload.find("widget")) {
+        Session_chat_widget decoded;
+        if (!object_members(*widget, {"id", "tool_call_id", "resource", "data"}, failure) ||
+            !identity_member(*widget, "id", decoded.id, failure) ||
+            !identity_member(*widget, "tool_call_id", decoded.tool_call_id, failure) ||
+            !data_member(*widget, "data", decoded.data, failure))
+        {
+            return std::nullopt;
+        }
+        const auto* resource = widget->find("resource");
+        auto reference = resource ? decode_session_chat_resource(*resource, failure) : std::nullopt;
+        if (!reference || result.kind != Session_chat_record_kind::WIDGET ||
+            decoded.tool_call_id != result.tool_call_id)
+        {
+            fail(failure, reason::k_frame_violation, "session chat widget origin or resource is invalid");
+            return std::nullopt;
+        }
+        decoded.resource = std::move(*reference);
+        result.widget = std::move(decoded);
+    }
+    if (result.kind == Session_chat_record_kind::WIDGET && !result.widget) {
+        fail(failure, reason::k_frame_violation, "session chat widget descriptor is missing");
+        return std::nullopt;
+    }
+    return result;
+}
+
+Json_value encode_session_chat_pending_request(const Session_chat_pending_request& request)
+{
+    auto value = Json_value::object();
+    value.set("id", Json_value(request.id));
+    value.set("revision", Json_value(request.revision));
+    value.set("kind", Json_value(session_chat_request_kind_name(request.kind)));
+    value.set("message_id", Json_value(request.message_id));
+    value.set("record_id", Json_value(request.record_id));
+    value.set("title", Json_value(request.title));
+    value.set("prompt", Json_value(request.prompt));
+    value.set("data", request.data);
+    if (request.data_resource) {
+        value.set("data_resource", encode_session_chat_resource(*request.data_resource));
+    }
+    encode_readiness(value, "response_available", "response_reason",
+        request.response_available, request.response_reason);
+    return value;
+}
+std::optional<Session_chat_pending_request> decode_session_chat_pending_request(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_pending_request result;
+    if (!object_members(payload, {"id", "revision", "kind", "message_id", "record_id", "title",
+            "prompt", "data", "data_resource", "response_available", "response_reason"}, failure) ||
+        !identity_member(payload, "id", result.id, failure) ||
+        !integer_member(payload, "revision", 1, k_max_session_chat_revision, result.revision, failure) ||
+        !enum_member(payload, "kind", k_request_kinds, result.kind, failure) ||
+        !identity_member(payload, "message_id", result.message_id, failure, true) ||
+        !identity_member(payload, "record_id", result.record_id, failure, true) ||
+        !text_member(payload, "title", k_max_session_chat_label_bytes, true, result.title, failure) ||
+        !text_member(payload, "prompt", k_max_session_chat_text_chunk_bytes, true, result.prompt, failure) ||
+        !data_member(payload, "data", result.data, failure) ||
+        !read_resource_member(payload, "data_resource", result.data_resource, failure) ||
+        !readiness(payload, "response_available", "response_reason",
+            result.response_available, result.response_reason, failure))
     {
         return std::nullopt;
     }
@@ -384,52 +700,178 @@ Json_value encode_session_chat_change(const Session_chat_change& change)
 {
     auto result = Json_value::object();
     result.set("kind", Json_value(session_chat_change_kind_name(change.kind)));
-    if (change.kind == Session_chat_change_kind::UPSERT) {
-        result.set("record", encode_session_chat_record(change.record));
-        result.set("after_id", Json_value(change.after_id));
-    }
-    else if (change.kind == Session_chat_change_kind::APPEND_TEXT) {
-        result.set("id", Json_value(change.id));
-        result.set("text", Json_value(change.text));
-    }
-    else if (change.kind == Session_chat_change_kind::REMOVE) {
-        result.set("id", Json_value(change.id));
+    switch (change.kind) {
+        case Session_chat_change_kind::RESET:
+            break;
+        case Session_chat_change_kind::UPSERT:
+            result.set("record", encode_session_chat_record(change.record));
+            result.set("after_id", Json_value(change.after_id));
+            break;
+        case Session_chat_change_kind::APPEND_TEXT:
+            result.set("id", Json_value(change.id));
+            result.set("text", Json_value(change.text));
+            result.set("revision", Json_value(change.revision));
+            break;
+        case Session_chat_change_kind::REQUEST_UPSERT:
+            result.set("request", encode_session_chat_pending_request(change.request));
+            break;
+        case Session_chat_change_kind::REMOVE:
+        case Session_chat_change_kind::REQUEST_REMOVE:
+            result.set("id", Json_value(change.id));
+            break;
     }
     return result;
 }
-std::optional<Session_chat_change> decode_session_chat_change(const Json_value& payload, Contract_failure* failure)
+std::optional<Session_chat_change> decode_session_chat_change(
+    const Json_value& payload, Contract_failure* failure)
 {
-    const auto* name = strict::string_member(payload, "kind");
-    const auto kind = name ? strict::value_of(k_change_kinds, *name) : std::nullopt;
-    if (!kind) {
-        fail(failure, reason::k_frame_violation, "session chat change kind is invalid");
+    Session_chat_change result;
+    if (!enum_member(payload, "kind", k_change_kinds, result.kind, failure)) {
         return std::nullopt;
     }
-    Session_chat_change result;
-    result.kind = *kind;
-    if (*kind == Session_chat_change_kind::RESET) {
-        if (!object_members(payload, {"kind"}, failure)) return std::nullopt;
+    switch (result.kind) {
+        case Session_chat_change_kind::RESET:
+            if (!object_members(payload, {"kind"}, failure)) {
+                return std::nullopt;
+            }
+            break;
+        case Session_chat_change_kind::UPSERT: {
+            if (!object_members(payload, {"kind", "record", "after_id"}, failure) ||
+                !identity_member(payload, "after_id", result.after_id, failure, true))
+            {
+                return std::nullopt;
+            }
+            const auto* record = payload.find("record");
+            auto decoded = record ? decode_session_chat_record(*record, failure) : std::nullopt;
+            if (!decoded || decoded->id == result.after_id) {
+                fail(failure, reason::k_frame_violation, "session chat upsert or position is invalid");
+                return std::nullopt;
+            }
+            result.record = std::move(*decoded);
+            break;
+        }
+        case Session_chat_change_kind::APPEND_TEXT:
+            if (!object_members(payload, {"kind", "id", "text", "revision"}, failure) ||
+                !identity_member(payload, "id", result.id, failure) ||
+                !text_member(payload, "text", k_max_session_chat_text_chunk_bytes,
+                    false, result.text, failure) ||
+                !integer_member(payload, "revision", 1, k_max_session_chat_revision,
+                    result.revision, failure))
+            {
+                return std::nullopt;
+            }
+            break;
+        case Session_chat_change_kind::REQUEST_UPSERT: {
+            if (!object_members(payload, {"kind", "request"}, failure)) {
+                return std::nullopt;
+            }
+            const auto* request = payload.find("request");
+            auto decoded = request ? decode_session_chat_pending_request(*request, failure) : std::nullopt;
+            if (!decoded) {
+                fail(failure, reason::k_frame_violation, "session chat request upsert is invalid");
+                return std::nullopt;
+            }
+            result.request = std::move(*decoded);
+            break;
+        }
+        case Session_chat_change_kind::REMOVE:
+        case Session_chat_change_kind::REQUEST_REMOVE:
+            if (!object_members(payload, {"kind", "id"}, failure) ||
+                !identity_member(payload, "id", result.id, failure))
+            {
+                return std::nullopt;
+            }
+            break;
     }
-    else if (*kind == Session_chat_change_kind::UPSERT) {
-        if (!object_members(payload, {"kind", "record", "after_id"}, failure)) return std::nullopt;
-        const auto* record = payload.find("record");
-        auto decoded = record ? decode_session_chat_record(*record, failure) : std::nullopt;
-        if (!record) fail(failure, reason::k_frame_violation, "upsert requires a record");
-        if (!decoded || !text_member(payload, "after_id", k_max_session_chat_identity_bytes, true,
-                result.after_id, failure)) return std::nullopt;
-        result.record = std::move(*decoded);
-        if (result.record.id == result.after_id) {
-            fail(failure, reason::k_frame_violation, "chat record cannot follow itself");
+    return result;
+}
+
+Json_value encode_session_chat_list_request(const Session_chat_list_request& request)
+{
+    auto result = encode_target_impl(request.target);
+    result.set("cursor", Json_value(request.cursor));
+    result.set("limit", Json_value(static_cast<int>(request.limit)));
+    return result;
+}
+std::optional<Session_chat_list_request> decode_session_chat_list_request(
+    const Json_value& payload, Contract_failure* failure)
+{
+    if (!object_members(payload, {"session", "correlation", "binding", "cursor", "limit"}, failure)) {
+        return std::nullopt;
+    }
+    auto target = decode_target_impl(payload, failure);
+    Session_chat_list_request result;
+    std::uint64_t limit = 0;
+    if (!target || !text_member(payload, "cursor", k_max_session_chat_cursor_bytes,
+            true, result.cursor, failure) ||
+        !integer_member(payload, "limit", 1, k_max_session_chat_candidates, limit, failure))
+    {
+        return std::nullopt;
+    }
+    result.target = std::move(*target);
+    result.limit = static_cast<std::uint32_t>(limit);
+    return result;
+}
+Json_value encode_session_chat_list_result(const Session_chat_list_result& result)
+{
+    auto value = Json_value::object();
+    encode_readiness(value, "available", "reason", result.available, result.reason);
+    if (result.available) {
+        auto candidates = Json_value::array();
+        for (const auto& candidate : result.candidates) {
+            auto entry = Json_value::object();
+            entry.set("id", Json_value(candidate.id));
+            entry.set("title", Json_value(candidate.title));
+            candidates.push_back(std::move(entry));
+        }
+        value.set("candidates", std::move(candidates));
+        value.set("cursor", Json_value(result.cursor));
+        value.set("more", Json_value(result.more));
+    }
+    return value;
+}
+std::optional<Session_chat_list_result> decode_session_chat_list_result(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_list_result result;
+    if (!object_members(payload, {"available", "reason", "candidates", "cursor", "more"}, failure) ||
+        !read_availability(payload, result.available, result.reason, failure))
+    {
+        return std::nullopt;
+    }
+    if (!result.available) {
+        if (payload.find("candidates") || payload.find("cursor") || payload.find("more")) {
+            fail(failure, reason::k_frame_violation, "unavailable conversation list carries state");
             return std::nullopt;
         }
+        return result;
     }
-    else {
-        const bool append = *kind == Session_chat_change_kind::APPEND_TEXT;
-        if (!(append ? object_members(payload, {"kind", "id", "text"}, failure) :
-                object_members(payload, {"kind", "id"}, failure)) ||
-            !text_member(payload, "id", k_max_session_chat_identity_bytes, false, result.id, failure) ||
-            (append && !text_member(payload, "text", k_max_session_chat_text_chunk_bytes, false, result.text, failure)))
+    if (!text_member(payload, "cursor", k_max_session_chat_cursor_bytes, true, result.cursor, failure) ||
+        !boolean_member(payload, "more", result.more, failure))
+    {
+        return std::nullopt;
+    }
+    const auto* candidates = strict::member_of_type(payload, "candidates", Json_type::ARRAY);
+    if (!candidates || candidates->as_array().size() > k_max_session_chat_candidates ||
+        (result.more && (result.cursor.empty() || candidates->as_array().empty())))
+    {
+        fail(failure, reason::k_frame_violation, "conversation list page is invalid");
+        return std::nullopt;
+    }
+    std::unordered_set<std::string> ids;
+    for (const auto& candidate : candidates->as_array()) {
+        Session_chat_candidate entry;
+        if (!object_members(candidate, {"id", "title"}, failure) ||
+            !identity_member(candidate, "id", entry.id, failure) ||
+            !text_member(candidate, "title", k_max_session_chat_label_bytes, true, entry.title, failure))
+        {
             return std::nullopt;
+        }
+        if (!ids.insert(entry.id).second) {
+            fail(failure, reason::k_frame_violation, "conversation candidate is repeated");
+            return std::nullopt;
+        }
+        result.candidates.push_back(std::move(entry));
     }
     return result;
 }
@@ -438,43 +880,69 @@ Json_value encode_session_chat_open_request(const Session_chat_open_request& req
 {
     auto result = encode_target_impl(request.target);
     result.set("subscription_id", Json_value(request.subscription_id));
+    result.set("conversation_id", Json_value(request.conversation_id));
     return result;
 }
-std::optional<Session_chat_open_request> decode_session_chat_open_request(const Json_value& payload, Contract_failure* failure)
+std::optional<Session_chat_open_request> decode_session_chat_open_request(
+    const Json_value& payload, Contract_failure* failure)
 {
-    if (!object_members(payload, {"session", "correlation", "binding", "subscription_id"}, failure)) return std::nullopt;
+    if (!object_members(payload,
+        {"session", "correlation", "binding", "subscription_id", "conversation_id"}, failure))
+    {
+        return std::nullopt;
+    }
     auto target = decode_target_impl(payload, failure);
     Session_chat_open_request result;
-    if (!target || !nonce_member(payload, "subscription_id", result.subscription_id, failure)) return std::nullopt;
+    if (!target || !nonce_member(payload, "subscription_id", result.subscription_id, failure) ||
+        !identity_member(payload, "conversation_id", result.conversation_id, failure))
+    {
+        return std::nullopt;
+    }
     result.target = std::move(*target);
     return result;
 }
 Json_value encode_session_chat_open_result(const Session_chat_open_result& result)
 {
     auto value = Json_value::object();
-    value.set("available", Json_value(result.available));
+    encode_readiness(value, "available", "reason", result.available, result.reason);
     if (result.available) {
         value.set("stream_id", Json_value(result.stream_id));
-        encode_input_readiness(value, result.input_available, result.input_reason);
+        value.set("conversation_id", Json_value(result.conversation_id));
+        value.set("title", Json_value(result.title));
+        value.set("features", encode_features(result.features));
+        encode_readiness(value, "input_available", "input_reason", result.input_available, result.input_reason);
     }
-    else value.set("reason", Json_value(result.reason));
     return value;
 }
-std::optional<Session_chat_open_result> decode_session_chat_open_result(const Json_value& payload, Contract_failure* failure)
+std::optional<Session_chat_open_result> decode_session_chat_open_result(
+    const Json_value& payload, Contract_failure* failure)
 {
-    if (!object_members(payload, {"available", "reason", "stream_id", "input_available", "input_reason"}, failure)) return std::nullopt;
     Session_chat_open_result result;
-    if (!read_availability(payload, result.available, result.reason, failure)) return std::nullopt;
+    if (!object_members(payload, {"available", "reason", "stream_id", "conversation_id", "title",
+            "features", "input_available", "input_reason"}, failure) ||
+        !read_availability(payload, result.available, result.reason, failure))
+    {
+        return std::nullopt;
+    }
     if (result.available) {
         if (!nonce_member(payload, "stream_id", result.stream_id, failure) ||
-            !input_readiness(payload, result.input_available, result.input_reason, failure)) return std::nullopt;
+            !identity_member(payload, "conversation_id", result.conversation_id, failure) ||
+            !text_member(payload, "title", k_max_session_chat_label_bytes, true, result.title, failure) ||
+            !read_features(payload, result.features, failure) ||
+            !readiness(payload, "input_available", "input_reason",
+                result.input_available, result.input_reason, failure))
+        {
+            return std::nullopt;
+        }
     }
-    else if (payload.find("stream_id") || payload.find("input_available") || payload.find("input_reason")) {
-        fail(failure, reason::k_frame_violation, "unavailable chat cannot carry a stream or input readiness");
+    else
+    if (payload.as_object().size() != 2) {
+        fail(failure, reason::k_frame_violation, "unavailable chat cannot carry a stream or capabilities");
         return std::nullopt;
     }
     return result;
 }
+
 Json_value encode_session_chat_observe_request(const Session_chat_observe_request& request)
 {
     auto result = Json_value::object();
@@ -484,20 +952,23 @@ Json_value encode_session_chat_observe_request(const Session_chat_observe_reques
     result.set("window_ms", Json_value(request.window_ms));
     return result;
 }
-std::optional<Session_chat_observe_request> decode_session_chat_observe_request(const Json_value& payload, Contract_failure* failure)
+std::optional<Session_chat_observe_request> decode_session_chat_observe_request(
+    const Json_value& payload, Contract_failure* failure)
 {
-    if (!object_members(payload, {"stream_id", "cursor", "limit", "window_ms"}, failure)) return std::nullopt;
     Session_chat_observe_request result;
-    if (!nonce_member(payload, "stream_id", result.stream_id, failure) ||
-        !text_member(payload, "cursor", k_max_session_chat_cursor_bytes, true, result.cursor, failure)) return std::nullopt;
-    const auto limit = strict::integer_member(payload, "limit", 1, k_max_session_chat_changes);
-    const auto window = strict::integer_member(payload, "window_ms", k_session_chat_window_ms, k_session_chat_window_ms);
-    if (!limit || !window) {
-        fail(failure, reason::k_frame_violation, "session chat observe limit or window is invalid");
+    std::uint64_t limit = 0;
+    std::uint64_t window = 0;
+    if (!object_members(payload, {"stream_id", "cursor", "limit", "window_ms"}, failure) ||
+        !nonce_member(payload, "stream_id", result.stream_id, failure) ||
+        !text_member(payload, "cursor", k_max_session_chat_cursor_bytes, true, result.cursor, failure) ||
+        !integer_member(payload, "limit", 1, k_max_session_chat_changes, limit, failure) ||
+        !integer_member(payload, "window_ms", k_session_chat_window_ms,
+            k_session_chat_window_ms, window, failure))
+    {
         return std::nullopt;
     }
-    result.limit = static_cast<std::uint32_t>(*limit);
-    result.window_ms = static_cast<int>(*window);
+    result.limit = static_cast<std::uint32_t>(limit);
+    result.window_ms = static_cast<int>(window);
     return result;
 }
 Json_value encode_session_chat_batch(const Session_chat_batch& batch)
@@ -505,23 +976,33 @@ Json_value encode_session_chat_batch(const Session_chat_batch& batch)
     auto result = Json_value::object();
     result.set("cursor", Json_value(batch.cursor));
     auto changes = Json_value::array();
-    for (const auto& change : batch.changes) changes.push_back(encode_session_chat_change(change));
+    for (const auto& change : batch.changes) {
+        changes.push_back(encode_session_chat_change(change));
+    }
     result.set("changes", std::move(changes));
     result.set("more", Json_value(batch.more));
-    encode_input_readiness(result, batch.input_available, batch.input_reason);
+    result.set("history_complete", Json_value(batch.history_complete));
+    result.set("history_coverage", Json_value(session_chat_history_coverage_name(batch.history_coverage)));
+    result.set("features", encode_features(batch.features));
+    encode_readiness(result, "input_available", "input_reason", batch.input_available, batch.input_reason);
     return result;
 }
-std::optional<Session_chat_batch> decode_session_chat_batch(const Json_value& payload, Contract_failure* failure)
+std::optional<Session_chat_batch> decode_session_chat_batch(
+    const Json_value& payload, Contract_failure* failure)
 {
-    if (!object_members(payload, {"cursor", "changes", "more", "input_available", "input_reason"}, failure)) return std::nullopt;
-    if (serialize_json(payload).size() > k_max_session_chat_batch_bytes) {
-        fail(failure, reason::k_payload_too_large, "encoded session chat batch exceeds its bound");
+    Session_chat_batch result;
+    if (!object_members(payload, {"cursor", "changes", "more", "history_complete", "history_coverage",
+            "features", "input_available", "input_reason"}, failure) ||
+        !text_member(payload, "cursor", k_max_session_chat_cursor_bytes, true, result.cursor, failure) ||
+        !boolean_member(payload, "more", result.more, failure) ||
+        !boolean_member(payload, "history_complete", result.history_complete, failure) ||
+        !enum_member(payload, "history_coverage", k_history_coverages, result.history_coverage, failure) ||
+        !read_features(payload, result.features, failure) ||
+        !readiness(payload, "input_available", "input_reason",
+            result.input_available, result.input_reason, failure))
+    {
         return std::nullopt;
     }
-    Session_chat_batch result;
-    if (!text_member(payload, "cursor", k_max_session_chat_cursor_bytes, true, result.cursor, failure) ||
-        !boolean_member(payload, "more", result.more, failure) ||
-        !input_readiness(payload, result.input_available, result.input_reason, failure)) return std::nullopt;
     const auto* changes = strict::member_of_type(payload, "changes", Json_type::ARRAY);
     if (!changes || changes->as_array().size() > k_max_session_chat_changes) {
         fail(failure, reason::k_frame_violation, "session chat changes are missing or exceed their bound");
@@ -529,7 +1010,9 @@ std::optional<Session_chat_batch> decode_session_chat_batch(const Json_value& pa
     }
     for (const auto& value : changes->as_array()) {
         auto change = decode_session_chat_change(value, failure);
-        if (!change) return std::nullopt;
+        if (!change) {
+            return std::nullopt;
+        }
         result.changes.push_back(std::move(*change));
     }
     if ((result.changes.empty() && result.more) || (!result.changes.empty() && result.cursor.empty())) {
@@ -538,74 +1021,284 @@ std::optional<Session_chat_batch> decode_session_chat_batch(const Json_value& pa
     }
     return result;
 }
+
 Json_value encode_session_chat_close_request(const Session_chat_close_request& request)
 {
     auto result = Json_value::object();
     result.set("stream_id", Json_value(request.stream_id));
     return result;
 }
-std::optional<Session_chat_close_request> decode_session_chat_close_request(const Json_value& payload, Contract_failure* failure)
+std::optional<Session_chat_close_request> decode_session_chat_close_request(
+    const Json_value& payload, Contract_failure* failure)
 {
     Session_chat_close_request result;
     if (!object_members(payload, {"stream_id"}, failure) ||
-        !nonce_member(payload, "stream_id", result.stream_id, failure)) return std::nullopt;
-    return result;
-}
-Json_value encode_session_chat_submit_request(const Session_chat_submit_request& request)
-{
-    auto result = Json_value::object();
-    result.set("stream_id", Json_value(request.stream_id));
-    result.set("message_id", Json_value(request.message_id));
-    result.set("text", Json_value(request.text));
-    return result;
-}
-std::optional<Session_chat_submit_request> decode_session_chat_submit_request(const Json_value& payload, Contract_failure* failure)
-{
-    Session_chat_submit_request result;
-    if (!object_members(payload, {"stream_id", "message_id", "text"}, failure) ||
-        !nonce_member(payload, "stream_id", result.stream_id, failure) ||
-        !nonce_member(payload, "message_id", result.message_id, failure) ||
-        !text_member(payload, "text", k_max_session_chat_submit_bytes, false, result.text, failure)) return std::nullopt;
-    return result;
-}
-Json_value encode_session_chat_submit_result(const Session_chat_submit_result& result)
-{
-    auto payload = Json_value::object();
-    payload.set("disposition", Json_value(session_chat_disposition_name(result.disposition)));
-    if (result.disposition == Session_chat_disposition::ACCEPTED) {
-        if (result.receipt) payload.set("receipt", Json_value(*result.receipt));
-    }
-    else payload.set("reason", Json_value(result.reason));
-    return payload;
-}
-std::optional<Session_chat_submit_result> decode_session_chat_submit_result(const Json_value& payload, Contract_failure* failure)
-{
-    if (!object_members(payload, {"disposition", "reason", "receipt"}, failure)) return std::nullopt;
-    const auto* name = strict::string_member(payload, "disposition");
-    const auto disposition = name ? strict::value_of(k_dispositions, *name) : std::nullopt;
-    if (!disposition) {
-        fail(failure, reason::k_frame_violation, "session chat disposition is invalid");
+        !nonce_member(payload, "stream_id", result.stream_id, failure))
+    {
         return std::nullopt;
     }
-    Session_chat_submit_result result;
-    result.disposition = *disposition;
-    if (*disposition == Session_chat_disposition::ACCEPTED) {
-        if (payload.find("reason")) {
-            fail(failure, reason::k_frame_violation, "accepted chat input cannot carry a refusal");
+    return result;
+}
+
+Json_value encode_session_chat_submit_request(const Session_chat_submit_request& request)
+{
+    auto result = encode_mutation_identity(request.stream_id, request.operation_id);
+    auto inputs = Json_value::array();
+    for (const auto& input : request.inputs) {
+        auto value = Json_value::object();
+        value.set("kind", Json_value(session_chat_input_kind_name(input.kind)));
+        if (input.kind == Session_chat_input_kind::TEXT) {
+            value.set("text", Json_value(input.text));
+        }
+        else {
+            value.set("path", Json_value(input.path));
+            value.set("mime_type", Json_value(input.mime_type));
+        }
+        inputs.push_back(std::move(value));
+    }
+    result.set("inputs", std::move(inputs));
+    return result;
+}
+std::optional<Session_chat_submit_request> decode_session_chat_submit_request(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_submit_request result;
+    if (!object_members(payload, {"stream_id", "operation_id", "inputs"}, failure) ||
+        !mutation_identity(payload, result.stream_id, result.operation_id, failure))
+    {
+        return std::nullopt;
+    }
+    const auto* inputs = strict::member_of_type(payload, "inputs", Json_type::ARRAY);
+    if (!inputs || inputs->as_array().empty() || inputs->as_array().size() > k_max_session_chat_inputs) {
+        fail(failure, reason::k_frame_violation, "session chat inputs are missing or exceed their bound");
+        return std::nullopt;
+    }
+    std::size_t text_bytes = 0;
+    for (const auto& value : inputs->as_array()) {
+        Session_chat_input input;
+        if (!enum_member(value, "kind", k_input_kinds, input.kind, failure)) {
+            return std::nullopt;
+        }
+        if (input.kind == Session_chat_input_kind::TEXT) {
+            if (!object_members(value, {"kind", "text"}, failure) ||
+                !text_member(value, "text", k_max_session_chat_submit_bytes, false, input.text, failure))
+            {
+                return std::nullopt;
+            }
+            text_bytes += input.text.size();
+            if (text_bytes > k_max_session_chat_submit_bytes) {
+                fail(failure, reason::k_payload_too_large, "session chat input text exceeds its bound");
+                return std::nullopt;
+            }
+        }
+        else {
+            if (!object_members(value, {"kind", "path", "mime_type"}, failure) ||
+                !text_member(value, "path", limits::k_max_working_directory_bytes,
+                    false, input.path, failure) ||
+                !text_member(value, "mime_type", 256, false, input.mime_type, failure))
+            {
+                return std::nullopt;
+            }
+        }
+        result.inputs.push_back(std::move(input));
+    }
+    return result;
+}
+
+Json_value encode_session_chat_respond_request(const Session_chat_respond_request& request)
+{
+    auto result = encode_mutation_identity(request.stream_id, request.operation_id);
+    result.set("request_id", Json_value(request.request_id));
+    result.set("revision", Json_value(request.revision));
+    result.set("kind", Json_value(session_chat_response_kind_name(request.kind)));
+    result.set("response", request.response);
+    return result;
+}
+std::optional<Session_chat_respond_request> decode_session_chat_respond_request(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_respond_request result;
+    if (!object_members(payload, {"stream_id", "operation_id", "request_id", "revision", "kind", "response"},
+            failure) ||
+        !mutation_identity(payload, result.stream_id, result.operation_id, failure) ||
+        !identity_member(payload, "request_id", result.request_id, failure) ||
+        !integer_member(payload, "revision", 1, k_max_session_chat_revision, result.revision, failure) ||
+        !enum_member(payload, "kind", k_response_kinds, result.kind, failure) ||
+        !data_member(payload, "response", result.response, failure, k_max_session_chat_submit_bytes))
+    {
+        return std::nullopt;
+    }
+    if (result.kind == Session_chat_response_kind::CANCEL && !result.response.as_object().empty()) {
+        fail(failure, reason::k_frame_violation, "native request cancellation cannot carry answers");
+        return std::nullopt;
+    }
+    return result;
+}
+
+Json_value encode_session_chat_app_action_request(const Session_chat_app_action_request& request)
+{
+    auto result = encode_mutation_identity(request.stream_id, request.operation_id);
+    result.set("message_id", Json_value(request.message_id));
+    result.set("record_id", Json_value(request.record_id));
+    result.set("widget_id", Json_value(request.widget_id));
+    result.set("tool_call_id", Json_value(request.tool_call_id));
+    result.set("resource_id", Json_value(request.resource_id));
+    result.set("resource_version", Json_value(request.resource_version));
+    result.set("name", Json_value(request.name));
+    result.set("arguments", request.arguments);
+    return result;
+}
+std::optional<Session_chat_app_action_request> decode_session_chat_app_action_request(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_app_action_request result;
+    if (!object_members(payload, {"stream_id", "operation_id", "message_id", "record_id", "widget_id",
+            "tool_call_id", "resource_id", "resource_version", "name", "arguments"}, failure) ||
+        !mutation_identity(payload, result.stream_id, result.operation_id, failure) ||
+        !identity_member(payload, "message_id", result.message_id, failure) ||
+        !identity_member(payload, "record_id", result.record_id, failure) ||
+        !identity_member(payload, "widget_id", result.widget_id, failure) ||
+        !identity_member(payload, "tool_call_id", result.tool_call_id, failure) ||
+        !identity_member(payload, "resource_id", result.resource_id, failure) ||
+        !identity_member(payload, "resource_version", result.resource_version, failure) ||
+        !identity_member(payload, "name", result.name, failure) ||
+        !data_member(payload, "arguments", result.arguments, failure, k_max_session_chat_submit_bytes))
+    {
+        return std::nullopt;
+    }
+    return result;
+}
+
+Json_value encode_session_chat_mutation_result(const Session_chat_mutation_result& result)
+{
+    auto value = Json_value::object();
+    value.set("disposition", Json_value(session_chat_disposition_name(result.disposition)));
+    if (result.disposition == Session_chat_disposition::ACCEPTED) {
+        if (result.receipt) {
+            value.set("receipt", Json_value(*result.receipt));
+        }
+        value.set("data", result.data);
+        if (result.data_resource) {
+            value.set("data_resource", encode_session_chat_resource(*result.data_resource));
+        }
+    }
+    else {
+        value.set("reason", Json_value(result.reason));
+    }
+    return value;
+}
+std::optional<Session_chat_mutation_result> decode_session_chat_mutation_result(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_mutation_result result;
+    if (!object_members(payload, {"disposition", "reason", "receipt", "data", "data_resource"}, failure) ||
+        !enum_member(payload, "disposition", k_dispositions, result.disposition, failure))
+    {
+        return std::nullopt;
+    }
+    if (result.disposition == Session_chat_disposition::ACCEPTED) {
+        if (payload.find("reason") || !data_member(payload, "data", result.data, failure) ||
+            !read_resource_member(payload, "data_resource", result.data_resource, failure))
+        {
+            fail(failure, reason::k_frame_violation, "accepted chat operation has an invalid result");
             return std::nullopt;
         }
         if (payload.find("receipt")) {
             std::string receipt;
-            if (!text_member(payload, "receipt", k_max_session_chat_identity_bytes, false, receipt, failure)) return std::nullopt;
+            if (!identity_member(payload, "receipt", receipt, failure)) {
+                return std::nullopt;
+            }
             result.receipt = std::move(receipt);
         }
     }
     else {
-        if (!read_reason(payload, result.reason, failure)) return std::nullopt;
-        if (payload.find("receipt")) {
-            fail(failure, reason::k_frame_violation, "unaccepted chat input cannot carry a receipt");
+        if (!read_reason(payload, result.reason, failure)) {
             return std::nullopt;
         }
+        if (payload.find("receipt") || payload.find("data") || payload.find("data_resource")) {
+            fail(failure, reason::k_frame_violation, "unaccepted chat operation cannot carry a receipt or result");
+            return std::nullopt;
+        }
+    }
+    return result;
+}
+
+Json_value encode_session_chat_read_resource_request(const Session_chat_read_resource_request& request)
+{
+    auto value = Json_value::object();
+    value.set("stream_id", Json_value(request.stream_id));
+    value.set("resource_id", Json_value(request.resource_id));
+    value.set("version", Json_value(request.version));
+    value.set("offset", Json_value(request.offset));
+    value.set("max_bytes", Json_value(static_cast<int>(request.max_bytes)));
+    return value;
+}
+std::optional<Session_chat_read_resource_request> decode_session_chat_read_resource_request(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_read_resource_request result;
+    std::uint64_t maximum = 0;
+    if (!object_members(payload, {"stream_id", "resource_id", "version", "offset", "max_bytes"}, failure) ||
+        !nonce_member(payload, "stream_id", result.stream_id, failure) ||
+        !identity_member(payload, "resource_id", result.resource_id, failure) ||
+        !identity_member(payload, "version", result.version, failure) ||
+        !integer_member(payload, "offset", 0, k_max_session_chat_resource_bytes, result.offset, failure) ||
+        !integer_member(payload, "max_bytes", 1, k_max_session_chat_resource_chunk_bytes, maximum, failure))
+    {
+        return std::nullopt;
+    }
+    result.max_bytes = static_cast<std::uint32_t>(maximum);
+    return result;
+}
+
+Json_value encode_session_chat_read_resource_result(const Session_chat_read_resource_result& result)
+{
+    auto value = Json_value::object();
+    encode_readiness(value, "available", "reason", result.available, result.reason);
+    if (result.available) {
+        value.set("resource", encode_session_chat_resource(result.resource));
+        value.set("offset", Json_value(result.offset));
+        value.set("bytes_base64", Json_value(encode_base64(result.bytes)));
+        value.set("eof", Json_value(result.eof));
+    }
+    return value;
+}
+std::optional<Session_chat_read_resource_result> decode_session_chat_read_resource_result(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_read_resource_result result;
+    if (!object_members(payload, {"available", "reason", "resource", "offset", "bytes_base64", "eof"}, failure) ||
+        !read_availability(payload, result.available, result.reason, failure))
+    {
+        return std::nullopt;
+    }
+    if (!result.available) {
+        if (payload.as_object().size() != 2) {
+            fail(failure, reason::k_frame_violation, "unavailable resource cannot carry bytes or extent");
+            return std::nullopt;
+        }
+        return result;
+    }
+    const auto* resource = payload.find("resource");
+    auto decoded = resource ? decode_session_chat_resource(*resource, failure) : std::nullopt;
+    const auto* base64 = strict::string_member(payload, "bytes_base64");
+    auto bytes = base64 ? decode_base64(*base64) : std::nullopt;
+    if (!decoded || !bytes || bytes->size() > k_max_session_chat_resource_chunk_bytes ||
+        !integer_member(payload, "offset", 0, k_max_session_chat_resource_bytes, result.offset, failure) ||
+        !boolean_member(payload, "eof", result.eof, failure))
+    {
+        fail(failure, reason::k_frame_violation, "resource chunk is invalid");
+        return std::nullopt;
+    }
+    result.resource = std::move(*decoded);
+    result.bytes = std::move(*bytes);
+    if (result.offset > result.resource.byte_length ||
+        result.bytes.size() > result.resource.byte_length - result.offset ||
+        result.eof != (result.offset + result.bytes.size() == result.resource.byte_length) ||
+        (!result.eof && result.bytes.empty()))
+    {
+        fail(failure, reason::k_frame_violation, "resource chunk extent is invalid");
+        return std::nullopt;
     }
     return result;
 }

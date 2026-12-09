@@ -368,6 +368,7 @@ names infer supplier identity or exception eligibility.
 
 `logonomic_cli_addon_add_qt_package(<target> <package_id> <out_directory>
 ADAPTER <target> [HELPERS <targets>...] [QTBASE_SOURCE <directory>]
+[QT_MODULES Network WebSockets] [QTWEBSOCKETS_SOURCE <directory>]
 [RUNTIME_NOTICES <directory>] [LINUX_RUNTIME_MATERIAL <file>]
 [PATCHELF <executable>] [EXTRA_FILES <source> <package-relative-destination>...]
 [OUT_RUNTIME_CHECK <out_command>] [OUT_QTBASE_SOURCE <out_directory>]
@@ -377,8 +378,8 @@ observation service. Add the SDK and select `Qt6::Core` before calling it.
 Configure `generated/logonomic-cli-addon.json` in the package's binary directory
 first, as for `logonomic_cli_addon_add_package`.
 
-The recipe copies the adapter and helpers into `adapter/` with their actual
-target filenames, and every file under
+The recipe copies the adapter into `adapter/` and helpers into `helpers/` with
+their actual target filenames, and every file under
 `package/{assets,capabilities,notices,provenance}`. It
 resolves the complete native dependency closure of each program, including
 non-Qt dependencies such as HTTP libraries. It deploys that closure and its
@@ -401,8 +402,16 @@ as `<library filename>.txt`. On Linux, the installed Debian/Ubuntu package is
 the alternative notice source; `LINUX_RUNTIME_MATERIAL` supplies exact
 acquisition facts for non-dpkg inputs using the format above. The Linux and
 macOS stages use the SDK's native deployers and retain their provenance.
-All programs share one runtime copy: Windows DLLs and Linux libraries reside
-in `adapter/`; macOS libraries reside in `helpers/runtime/`. MSVC runtimes come
+`QT_MODULES` declares the additional Network and WebSockets runtime modules.
+Network uses the selected qtbase notices; `QTWEBSOCKETS_SOURCE` supplies matching
+WebSockets notices, with the same adjacent-source or matching-tag discovery.
+Each declared module's source notices and installed SBOM participate in indexing.
+Linux libraries reside once in `adapter/`; helpers use an executable-relative
+RPATH to that directory. macOS libraries reside once in `helpers/runtime/` and
+the native deployer rewrites each program's loader-relative imports. Windows
+copies the identical selected DLL bytes beside the adapter and each helper
+directory that imports them, so native app-local lookup works without PATH
+changes. The layout check rejects conflicting DLL copies. MSVC runtimes come
 from the selected compiler's redistributables, with separate private Debug
 runtime notices. The recipe preserves the SDK's macOS signing selection.
 

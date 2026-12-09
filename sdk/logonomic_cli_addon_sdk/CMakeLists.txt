@@ -93,6 +93,7 @@ set(_logonomic_cli_addon_sdk_sources
     src/session_wake.cpp
     src/session_chat.cpp
     src/session_chat_channel.cpp
+    src/session_chat_native_bridge.cpp
     src/terminal_identity.cpp
     src/startup_observer.cpp
     src/session_observation.cpp
@@ -141,6 +142,9 @@ target_include_directories(logonomic_cli_addon_sdk
 target_link_libraries(logonomic_cli_addon_sdk PUBLIC
     logonomic_cli_addon_sdk::headers
     Threads::Threads)
+if(WIN32)
+    target_link_libraries(logonomic_cli_addon_sdk PRIVATE ws2_32)
+endif()
 logonomic_cli_addon_sdk_configure_target(logonomic_cli_addon_sdk)
 
 # Provider tests opt into these headers; SDK consumers do not inherit them.
@@ -260,6 +264,19 @@ if(LOGONOMIC_CLI_ADDON_SDK_BUILD_TESTS)
         set_tests_properties(logonomic_cli_addon_session_chat_tests PROPERTIES TIMEOUT 15)
         add_test(NAME logonomic_cli_addon_session_chat_idle_tests COMMAND logonomic_cli_addon_session_chat_tests --idle-window)
         set_tests_properties(logonomic_cli_addon_session_chat_idle_tests PROPERTIES TIMEOUT 70)
+    endif()
+
+    add_executable(logonomic_cli_addon_session_chat_native_bridge_tests
+        tests/session_chat_native_bridge_tests.cpp tests/session_chat_native_fixture.h)
+    target_link_libraries(logonomic_cli_addon_session_chat_native_bridge_tests PRIVATE logonomic_cli_addon_sdk::sdk)
+    if(WIN32)
+        target_link_libraries(logonomic_cli_addon_session_chat_native_bridge_tests PRIVATE ws2_32)
+    endif()
+    logonomic_cli_addon_sdk_configure_target(logonomic_cli_addon_session_chat_native_bridge_tests)
+    if(_logonomic_cli_addon_sdk_top_level)
+        add_test(NAME logonomic_cli_addon_session_chat_native_bridge_tests
+            COMMAND logonomic_cli_addon_session_chat_native_bridge_tests)
+        set_tests_properties(logonomic_cli_addon_session_chat_native_bridge_tests PROPERTIES TIMEOUT 60)
     endif()
 
     add_executable(logonomic_cli_addon_sdk_tests

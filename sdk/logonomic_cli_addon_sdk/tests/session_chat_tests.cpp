@@ -45,9 +45,20 @@ Record record(std::string id, std::string text)
 {
     Record result;
     result.id = std::move(id);
+    result.message_id = result.id;
+    result.turn_id = "turn-one";
     result.role = "assistant";
     result.phase = addon::Session_chat_phase::FINAL;
     result.text = std::move(text);
+    return result;
+}
+
+addon::Session_chat_submit_request text_request(std::string id, std::string text)
+{
+    addon::Session_chat_submit_request result;
+    result.stream_id = stream;
+    result.operation_id = std::move(id);
+    result.inputs.push_back({addon::Session_chat_input_kind::TEXT, std::move(text), {}, {}});
     return result;
 }
 
@@ -61,6 +72,7 @@ void apply(std::vector<Record>& records, const Change& change)
     if (change.kind == Kind::APPEND_TEXT) {
         require(found != records.end(), "append must name a previously upserted record");
         found->text += change.text;
+        found->revision = change.revision;
         return;
     }
     if (found != records.end()) records.erase(found);
@@ -130,7 +142,7 @@ void contracts()
         decoded_output && decoded_output->session_chat && !decoded_output->session_wake,
         "chat preparation is independent from wake and export");
     auto future_offer = addon::encode_session_chat_offer();
-    future_offer.set("version", addon::Json_value(2));
+    future_offer.set("version", addon::Json_value(3));
     input.set("session_chat", future_offer);
     output.set("session_chat", future_offer);
     decoded_input = addon::decode_prepare_request(input, &failure);
@@ -154,7 +166,7 @@ void contracts()
     resumed.acknowledgment.record_digest_hex = addon::resume_record_digest_hex(resume.resume_record);
     auto decoded_resume = addon::decode_resume_prepare_result(addon::encode_resume_prepare_result(resumed), &failure);
     require(decoded_resume && decoded_resume->patch.session_chat, "resume preserves independent chat preparation");
-    auto open = addon::encode_session_chat_open_request({target(), stream});
+    auto open = addon::encode_session_chat_open_request({target(), stream, "native-thread"});
     require(addon::decode_session_chat_open_request(open, &failure).has_value(), "complete exact target must decode");
     open.find("correlation")->set("transition_nonce", addon::Json_value("native-thread"));
     require(!addon::decode_session_chat_open_request(open, &failure), "native id is not a transition nonce");
@@ -164,15 +176,15 @@ void contracts()
     observe = addon::encode_session_chat_observe_request({stream, {}});
     observe.set("window_ms", addon::Json_value(100));
     require(!addon::decode_session_chat_observe_request(observe, &failure), "the live contract cannot be converted into short polling windows");
-    auto submit = addon::encode_session_chat_submit_request({stream, std::string(32, 'b'), std::string(49153, 'x')});
+    auto submit = addon::encode_session_chat_submit_request(text_request(std::string(32, 'b'), std::string(49153, 'x')));
     require(!addon::decode_session_chat_submit_request(submit, &failure), "human input has its independent 48KiB limit");
-    submit = addon::encode_session_chat_submit_request({stream, std::string(32, 'b'), std::string("a\0b", 3)});
+    submit = addon::encode_session_chat_submit_request(text_request(std::string(32, 'b'), std::string("a\0b", 3)));
     require(!addon::decode_session_chat_submit_request(submit, &failure), "human input cannot contain NUL");
     for (auto disposition : {addon::Session_chat_disposition::ACCEPTED, addon::Session_chat_disposition::REJECTED,
             addon::Session_chat_disposition::UNAVAILABLE, addon::Session_chat_disposition::UNCERTAIN})
     {
-        addon::Session_chat_submit_result result{disposition, disposition == addon::Session_chat_disposition::ACCEPTED ? "" : "native_state_changed", {}};
-        require(addon::decode_session_chat_submit_result(addon::encode_session_chat_submit_result(result), &failure).has_value(),
+        addon::Session_chat_mutation_result result{disposition, disposition == addon::Session_chat_disposition::ACCEPTED ? "" : "native_state_changed", {}};
+        require(addon::decode_session_chat_mutation_result(addon::encode_session_chat_mutation_result(result), &failure).has_value(),
             "all human submit outcomes retain their distinct meanings");
     }
 }
@@ -184,7 +196,7 @@ void private_authority_is_redacted()
     bound.launch_environment.effective_environment.set("NATIVE_TOKEN", addon::Json_value("private-environment-token"));
     auto invocation = addon::Json_value::object();
     invocation.set("capability_id", addon::Json_value("session-chat"));
-    invocation.set("payload", addon::encode_session_chat_open_request({bound, stream}));
+    invocation.set("payload", addon::encode_session_chat_open_request({bound, stream, "native-thread"}));
     transcript.record_host_frame(invocation);
     addon::Launch_patch patch;
     patch.disposition.emplace();
@@ -207,6 +219,7 @@ void pagination_and_reconciliation()
 {
     Context context;
     addon::Session_chat_channel channel(stream);
+    channel.set_features({{"input_text", true, {}}});
     channel.set_input_available(true);
     std::string body;
     for (unsigned i = 0; i != 20000; ++i) body += "\xE2\x82\xAC\"\n\x01";
@@ -219,7 +232,8 @@ void pagination_and_reconciliation()
     require(channel.replace_records(native), "native reorder, removal and append are valid");
     cursor = drain(channel, context, seen, cursor);
     require(seen == native, "order, metadata and removal must reconcile without native-text inference");
-    require(channel.replace_records({}, true), "empty native branch replacement is valid");
+    channel.reset();
+    require(channel.replace_records({}), "empty native branch replacement is valid");
     cursor = drain(channel, context, seen, cursor);
     require(seen.empty(), "explicit native reset clears all previous rows");
     channel.set_input_available(false, "approval_pending");
@@ -227,6 +241,7 @@ void pagination_and_reconciliation()
     auto readiness = channel.observe(context, {stream, cursor}, &failure);
     require(readiness && readiness->changes.empty() && readiness->cursor == cursor && !readiness->input_available,
         "readiness-only event changes no transcript cursor or record");
+    channel.set_features({{"input_text", true, {}}});
     channel.set_input_available(true);
     auto next = channel.observe(context, {stream, cursor}, &failure);
     require(next && next->changes.empty() && next->input_available,
@@ -245,6 +260,7 @@ void coalescing_preserves_unacknowledged_page()
 {
     Context context;
     addon::Session_chat_channel channel(stream);
+    channel.set_features({{"input_text", true, {}}});
     channel.set_input_available(true);
     std::vector<Record> native{record("streaming", std::string(100000, 'a')), record("unseen", "superseded")};
     require(channel.replace_records(native), "initial native state is valid");
@@ -269,10 +285,11 @@ void coalesced_revisions_cannot_exceed_the_exposed_state_bound()
 {
     Context context;
     unsigned dispatched = 0;
-    addon::Session_chat_channel channel(stream, [&](addon::Invocation_context&, const addon::Session_chat_submit_request&) {
+    addon::Session_chat_channel channel(stream, {[&](addon::Invocation_context&, const addon::Session_chat_submit_request&) {
         ++dispatched;
-        return addon::Session_chat_submit_result{addon::Session_chat_disposition::ACCEPTED, {}, {}};
-    });
+        return addon::Session_chat_mutation_result{addon::Session_chat_disposition::ACCEPTED, {}, {}};
+    }});
+    channel.set_features({{"input_text", true, {}}});
     channel.set_input_available(true);
     addon::Contract_failure failure;
     std::vector<Record> desired;
@@ -290,7 +307,7 @@ void coalesced_revisions_cannot_exceed_the_exposed_state_bound()
     for (int index = 9; index >= 0 && !resync_required; --index) {
         for (auto& value : desired) value.text.clear();
         desired[index].text.assign(body_bytes, static_cast<char>('a' + index));
-        require(channel.replace_records(desired, false, &failure), "each one-MiB native snapshot remains within its own bound");
+        require(channel.replace_records(desired, &failure), "each one-MiB native snapshot remains within its own bound");
         for (unsigned page = 0; page != 128 && seen[index].text.size() != body_bytes; ++page) {
             const addon::Session_chat_observe_request request{stream, cursor, 1};
             const auto batch = channel.observe(context, request, &failure);
@@ -315,7 +332,7 @@ void coalesced_revisions_cannot_exceed_the_exposed_state_bound()
         require(resync_required || seen[index].text.size() == body_bytes, "bounded pages must make progress or explicitly require resync");
     }
     require(resync_required, "coalesced partial projections must stop before growing beyond the retained-state bound");
-    require(channel.submit(context, {stream, std::string(32, 'b'), "Continue."}).disposition ==
+    require(channel.submit(context, text_request(std::string(32, 'b'), "Continue.")).disposition ==
         addon::Session_chat_disposition::UNAVAILABLE && dispatched == 0,
         "a stream requiring resync cannot dispatch new human input");
 }
@@ -363,30 +380,31 @@ void submission_admission()
 {
     Context context;
     unsigned dispatched = 0;
-    addon::Session_chat_channel channel(stream, [&](addon::Invocation_context&, const addon::Session_chat_submit_request& request) {
+    addon::Session_chat_channel channel(stream, {[&](addon::Invocation_context&, const addon::Session_chat_submit_request& request) {
         ++dispatched;
-        return addon::Session_chat_submit_result{request.text == "uncertain" ? addon::Session_chat_disposition::UNCERTAIN :
-            addon::Session_chat_disposition::ACCEPTED, request.text == "uncertain" ? "native_receipt_lost" : "", {}};
-    });
+        return addon::Session_chat_mutation_result{request.inputs.front().text == "uncertain" ? addon::Session_chat_disposition::UNCERTAIN :
+            addon::Session_chat_disposition::ACCEPTED, request.inputs.front().text == "uncertain" ? "native_receipt_lost" : "", {}};
+    }});
+    channel.set_features({{"input_text", true, {}}});
     channel.set_input_available(true);
-    addon::Session_chat_submit_request request{stream, std::string(32, 'b'), "accepted"};
+    auto request = text_request(std::string(32, 'b'), "accepted");
     require(channel.submit(context, request).disposition == addon::Session_chat_disposition::ACCEPTED, "native acceptance must reach the caller");
     require(channel.submit(context, request).disposition == addon::Session_chat_disposition::ACCEPTED && dispatched == 1,
         "accepted request id must never cause a second native dispatch");
-    request.text = "different";
+    request.inputs.front().text = "different";
     require(channel.submit(context, request).disposition == addon::Session_chat_disposition::REJECTED && dispatched == 1,
         "conflicting reuse of a message id is rejected before native dispatch");
-    request = {stream, std::string(32, 'c'), "uncertain"};
+    request = text_request(std::string(32, 'c'), "uncertain");
     require(channel.submit(context, request).disposition == addon::Session_chat_disposition::UNCERTAIN, "lost native receipt must remain uncertain");
     require(channel.submit(context, request).disposition == addon::Session_chat_disposition::UNCERTAIN && dispatched == 2,
         "uncertain input must never be automatically or implicitly resubmitted");
-    for (unsigned i = 2; i != addon::k_max_session_chat_message_ids; ++i) {
-        request = {stream, addon::random_nonce_hex(), "accepted"};
+    for (unsigned i = 2; i != addon::k_max_session_chat_mutations; ++i) {
+        request = text_request(addon::random_nonce_hex(), "accepted");
         require(channel.submit(context, request).disposition == addon::Session_chat_disposition::ACCEPTED, "finite ledger admits its documented number of ids");
     }
-    request = {stream, addon::random_nonce_hex(), "accepted"};
+    request = text_request(addon::random_nonce_hex(), "accepted");
     require(channel.submit(context, request).disposition == addon::Session_chat_disposition::UNAVAILABLE &&
-        dispatched == addon::k_max_session_chat_message_ids, "ledger exhaustion refuses new input before native dispatch");
+        dispatched == addon::k_max_session_chat_mutations, "ledger exhaustion refuses new input before native dispatch");
     channel.close();
     require(channel.submit(context, request).disposition == addon::Session_chat_disposition::UNAVAILABLE,
         "a closed stream cannot regain submission authority");
@@ -394,11 +412,12 @@ void submission_admission()
     std::promise<void> started;
     std::promise<void> finish;
     auto finished = finish.get_future();
-    addon::Session_chat_channel inflight(stream, [&](addon::Invocation_context&, const addon::Session_chat_submit_request&) {
+    addon::Session_chat_channel inflight(stream, {[&](addon::Invocation_context&, const addon::Session_chat_submit_request&) {
         started.set_value();
         finished.wait();
-        return addon::Session_chat_submit_result{addon::Session_chat_disposition::ACCEPTED, "", {}};
-    });
+        return addon::Session_chat_mutation_result{addon::Session_chat_disposition::ACCEPTED, "", {}};
+    }});
+    inflight.set_features({{"input_text", true, {}}});
     inflight.set_input_available(true);
     auto send = std::async(std::launch::async, [&] { return inflight.submit(context, request); });
     require(started.get_future().wait_for(1s) == std::future_status::ready, "native dispatch started");
@@ -406,6 +425,257 @@ void submission_admission()
     finish.set_value();
     require(send.get().disposition == addon::Session_chat_disposition::ACCEPTED,
         "closing observation cannot revoke or rewrite an already dispatched input outcome");
+}
+
+void conflicting_response_retry_preserves_original_claim()
+{
+    using Disposition = addon::Session_chat_disposition;
+    for (const auto disposition : {Disposition::ACCEPTED, Disposition::UNCERTAIN, Disposition::REJECTED}) {
+        Context context;
+        std::atomic<unsigned> dispatches = 0;
+        std::promise<std::string> entered;
+        auto entered_future = entered.get_future();
+        std::promise<void> finish;
+        auto finished = finish.get_future();
+        addon::Session_chat_mutation_result native_result;
+        native_result.disposition = disposition;
+        if (disposition == Disposition::ACCEPTED) {
+            native_result.receipt = "first-native-receipt";
+        }
+        else {
+            native_result.reason = disposition == Disposition::UNCERTAIN
+                ? "native_receipt_lost" : "native_response_rejected";
+        }
+        addon::Session_chat_channel::Handlers handlers;
+        handlers.respond = [&](addon::Invocation_context&, const addon::Session_chat_respond_request& request) {
+            if (++dispatches == 1) {
+                entered.set_value(request.operation_id);
+                finished.wait();
+                return native_result;
+            }
+            addon::Session_chat_mutation_result result;
+            result.disposition = Disposition::ACCEPTED;
+            result.receipt = request.operation_id;
+            return result;
+        };
+        addon::Session_chat_channel channel(stream, std::move(handlers));
+        channel.set_features({{"form", true, {}}});
+        addon::Session_chat_pending_request pending;
+        pending.id = "native-form";
+        pending.revision = 4;
+        pending.response_available = true;
+        require(channel.replace_requests({pending}), "native request is ready for response arbitration");
+        addon::Session_chat_respond_request original;
+        original.stream_id = stream;
+        original.operation_id = std::string(32, 'b');
+        original.request_id = pending.id;
+        original.revision = pending.revision;
+        original.response.set("count", addon::Json_value(1));
+        auto response = std::async(std::launch::async, [&] { return channel.respond(context, original); });
+        if (entered_future.wait_for(1s) != std::future_status::ready) {
+            finish.set_value();
+            response.wait();
+            require(false, "the original native response must enter before the retry interleaving");
+        }
+        const auto admitted_id = entered_future.get();
+        auto conflict = original;
+        conflict.response.set("count", addon::Json_value(2));
+        const auto conflicting_result = channel.respond(context, conflict);
+        auto fresh = original;
+        fresh.operation_id = std::string(32, 'c');
+        const auto fresh_result = channel.respond(context, fresh);
+        const auto duplicate_result = channel.respond(context, original);
+        const auto before_settlement = dispatches.load();
+
+        // Settle the held native call before assertions so a regression reports
+        // the failed contract instead of leaving the future blocked in teardown.
+        finish.set_value();
+        const auto original_result = response.get();
+        const auto replay = channel.respond(context, original);
+        const auto after_settlement = channel.respond(context, fresh);
+
+        require(admitted_id == original.operation_id, "native dispatch retains the original operation identity");
+        require(conflicting_result.disposition == Disposition::REJECTED &&
+            conflicting_result.reason == "operation_id_conflict",
+            "changed-payload reuse of an in-flight operation ID is rejected");
+        require(fresh_result.disposition == Disposition::UNCERTAIN && before_settlement == 1,
+            "a conflicting retry cannot release the original claim for a fresh operation ID");
+        require(duplicate_result.disposition == Disposition::UNCERTAIN,
+            "identical in-flight replay cannot dispatch another native response");
+        require(original_result.disposition == native_result.disposition &&
+            original_result.reason == native_result.reason && original_result.receipt == native_result.receipt &&
+            replay.disposition == native_result.disposition && replay.reason == native_result.reason &&
+            replay.receipt == native_result.receipt,
+            "conflicting retries cannot replace the original native outcome or its replayed receipt");
+        if (disposition == Disposition::ACCEPTED) {
+            require(after_settlement.disposition == Disposition::UNAVAILABLE && dispatches == 1,
+                "accepted original response retires the pending request without a second dispatch");
+        }
+        else
+        if (disposition == Disposition::UNCERTAIN) {
+            require(after_settlement.disposition == Disposition::UNCERTAIN && dispatches == 1,
+                "uncertain original response keeps its claim against a fresh operation ID");
+        }
+        else {
+            require(after_settlement.disposition == Disposition::ACCEPTED && dispatches == 2,
+                "the original native rejection can legitimately release the still-pending request");
+        }
+    }
+}
+
+void rich_requests_resources_and_actions()
+{
+    Context context;
+    unsigned submissions = 0;
+    unsigned responses = 0;
+    unsigned actions = 0;
+    addon::Session_chat_channel::Handlers handlers;
+    handlers.submit = [&](addon::Invocation_context&, const addon::Session_chat_submit_request&) {
+        ++submissions;
+        return addon::Session_chat_mutation_result{addon::Session_chat_disposition::ACCEPTED, {}, {}};
+    };
+    handlers.respond = [&](addon::Invocation_context&, const addon::Session_chat_respond_request& request) {
+        ++responses;
+        require(request.response.find("count")->is_integer(), "typed form answers preserve JSON types");
+        return addon::Session_chat_mutation_result{addon::Session_chat_disposition::ACCEPTED, {}, {}};
+    };
+    handlers.app_action = [&](addon::Invocation_context&, const addon::Session_chat_app_action_request&) {
+        ++actions;
+        addon::Session_chat_mutation_result result;
+        result.disposition = addon::Session_chat_disposition::ACCEPTED;
+        result.data.set("structuredContent", addon::Json_value::object());
+        result.data.find("structuredContent")->set("ok", addon::Json_value(true));
+        return result;
+    };
+    addon::Session_chat_channel channel(stream, std::move(handlers));
+    channel.set_features({{"input_text", true, {}}, {"resources", true, {}},
+        {"form", true, {}}, {"widgets", true, {}}});
+    channel.set_input_available(true);
+    const std::string bytes = std::string(35000, 'a') + std::string(1, '\0') + std::string(35000, 'b');
+    addon::Session_chat_resource resource{"resource-one", "revision-one", "application/octet-stream", bytes.size()};
+    require(channel.add_resource(resource, bytes), "immutable binary resource is admitted once");
+    require(!channel.add_resource(resource, bytes), "resource identity cannot be rebound inside a stream");
+    std::string reconstructed;
+    while (reconstructed.size() < bytes.size()) {
+        const auto chunk = channel.read_resource(context,
+            {stream, resource.id, resource.version, reconstructed.size(), 32768});
+        require(chunk.available && chunk.offset == reconstructed.size() && chunk.bytes.size() <= 32768,
+            "resource reads retain exact bounded offset extents");
+        const auto encoded = addon::encode_session_chat_read_resource_result(chunk);
+        require(addon::serialize_json(encoded).size() <= addon::k_max_session_chat_batch_bytes &&
+            addon::decode_session_chat_read_resource_result(encoded, nullptr).has_value(),
+            "binary chunk is a valid bounded wire result");
+        reconstructed += chunk.bytes;
+    }
+    require(reconstructed == bytes, "binary resource chunks reconstruct exact bytes including NUL");
+    require(!channel.read_resource(context, {stream, resource.id, "other", 0, 1}).available,
+        "resource version is part of read authority");
+    require(!channel.read_resource(context, {stream, resource.id, resource.version, bytes.size() + 1, 1}).available,
+        "offset cannot exceed immutable resource extent");
+
+    auto widget = record("widget-block", {});
+    widget.kind = addon::Session_chat_record_kind::WIDGET;
+    widget.tool_call_id = "native-tool-call";
+    widget.widget = addon::Session_chat_widget{"widget-one", widget.tool_call_id, resource, addon::Json_value::object()};
+    require(channel.replace_records({widget}), "widget origin refers to a registered immutable resource");
+    addon::Session_chat_pending_request pending;
+    pending.id = "native-request";
+    pending.revision = 4;
+    pending.kind = addon::Session_chat_request_kind::FORM;
+    pending.title = "Native input";
+    pending.response_available = true;
+    pending.data.set("type", addon::Json_value("object"));
+    require(channel.replace_requests({pending}), "native request is independently published");
+    addon::Session_chat_respond_request response;
+    response.stream_id = stream;
+    response.operation_id = std::string(32, 'b');
+    response.request_id = pending.id;
+    response.revision = 3;
+    response.response.set("count", addon::Json_value(7));
+    require(channel.respond(context, response).disposition == addon::Session_chat_disposition::UNAVAILABLE && responses == 0,
+        "stale request revision cannot dispatch a native answer");
+    response.revision = pending.revision;
+    require(channel.respond(context, response).disposition == addon::Session_chat_disposition::ACCEPTED && responses == 1,
+        "native response is accepted exactly once");
+    require(channel.respond(context, response).disposition == addon::Session_chat_disposition::ACCEPTED && responses == 1,
+        "resolved request can replay its own retained receipt");
+    require(channel.submit(context, text_request(response.operation_id, "different operation")).disposition ==
+        addon::Session_chat_disposition::REJECTED && submissions == 0,
+        "shared mutation identity cannot be reused across operation kinds");
+    response.operation_id = std::string(32, 'c');
+    require(channel.respond(context, response).disposition == addon::Session_chat_disposition::UNAVAILABLE && responses == 1,
+        "accepted response retires native request authority");
+    pending.id = "answered-in-terminal";
+    require(channel.replace_requests({pending}) && channel.replace_requests({}), "native terminal resolution removes the request");
+    response.request_id = pending.id;
+    require(channel.respond(context, response).disposition == addon::Session_chat_disposition::UNAVAILABLE && responses == 1,
+        "rich response cannot revive a request already resolved by the native terminal");
+
+    addon::Session_chat_app_action_request action;
+    action.stream_id = stream;
+    action.operation_id = std::string(32, 'd');
+    action.message_id = widget.message_id;
+    action.record_id = widget.id;
+    action.widget_id = widget.widget->id;
+    action.tool_call_id = "different-origin";
+    action.resource_id = resource.id;
+    action.resource_version = resource.version;
+    action.name = "native-tool";
+    require(channel.app_action(context, action).disposition == addon::Session_chat_disposition::UNAVAILABLE && actions == 0,
+        "caller cannot change the widget's originating native tool context");
+    action.tool_call_id = widget.tool_call_id;
+    action.resource_version = "retired-version";
+    require(channel.app_action(context, action).disposition == addon::Session_chat_disposition::UNAVAILABLE && actions == 0,
+        "old widget resource revision cannot acquire replacement widget authority");
+    action.resource_version = resource.version;
+    const auto result = channel.app_action(context, action);
+    require(result.disposition == addon::Session_chat_disposition::ACCEPTED &&
+        result.data.find("structuredContent") && actions == 1, "native app structured output is preserved");
+    require(channel.app_action(context, action).disposition == addon::Session_chat_disposition::ACCEPTED && actions == 1,
+        "widget action receipt replay never redispatches");
+    channel.reset();
+    require(!channel.read_resource(context, {stream, resource.id, resource.version, 0, 1}).available,
+        "reset retires resource authority even before the next page is acknowledged");
+    require(!channel.add_resource(resource, bytes), "reset cannot revive an old resource identity");
+    action.operation_id = std::string(32, 'e');
+    require(channel.app_action(context, action).disposition == addon::Session_chat_disposition::UNAVAILABLE && actions == 1,
+        "reset retires new widget action authority");
+    require(channel.app_action(context, addon::Session_chat_app_action_request{
+        stream, std::string(32, 'd'), widget.message_id, widget.id, widget.widget->id,
+        widget.tool_call_id, resource.id, resource.version, "native-tool", addon::Json_value::object()}).disposition == addon::Session_chat_disposition::ACCEPTED,
+        "reset preserves the old action's exact retained outcome");
+}
+
+void history_completion_and_resource_lifetime()
+{
+    Context context;
+    addon::Session_chat_channel channel(stream);
+    channel.set_features({{"resources", true, {}}});
+    addon::Contract_failure failure;
+    const auto first = channel.observe(context, {stream, {}}, &failure);
+    require(first && !first->more && !first->history_complete,
+        "empty current delta backlog is not native initial history completion");
+    channel.set_history_state(true, addon::Session_chat_history_coverage::RETAINED_WINDOW);
+    const auto completed = channel.observe(context, {stream, first->cursor}, &failure);
+    require(completed && completed->changes.empty() && completed->history_complete &&
+        completed->history_coverage == addon::Session_chat_history_coverage::RETAINED_WINDOW,
+        "native truncated-history completion is distinct from full-history coverage");
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future();
+    addon::Session_chat_resource resource{"lazy", "immutable", "text/plain", 1};
+    require(channel.add_resource(resource, [&](addon::Invocation_context&, std::uint64_t, std::uint32_t) {
+        entered.set_value();
+        released.wait();
+        return std::optional<std::string>("x");
+    }), "bounded immutable resource reader is admitted");
+    auto reading = std::async(std::launch::async, [&] {
+        return channel.read_resource(context, {stream, resource.id, resource.version, 0, 1});
+    });
+    require(entered.get_future().wait_for(1s) == std::future_status::ready, "native resource acquisition started");
+    channel.reset();
+    release.set_value();
+    require(!reading.get().available, "resource reply cannot outlive the authority that admitted its read");
 }
 
 void idle_window()
@@ -441,6 +711,9 @@ int main(int argc, char** argv)
             coalesced_revisions_cannot_exceed_the_exposed_state_bound();
             native_events_and_cancellation();
             submission_admission();
+            conflicting_response_retry_preserves_original_claim();
+            rich_requests_resources_and_actions();
+            history_completion_and_resource_lifetime();
         }
         std::cout << "PASS session-chat contract/channel" << std::endl;
         return 0;
