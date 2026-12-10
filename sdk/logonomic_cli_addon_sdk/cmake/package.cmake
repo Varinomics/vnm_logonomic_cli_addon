@@ -179,7 +179,7 @@ endfunction()
 # FINALIZE_COMMAND replaces the runtime-deployment and indexing commands after
 # all inputs are copied. The caller must deploy its runtime and write the index.
 function(logonomic_cli_addon_add_package target package_id out_directory)
-    cmake_parse_arguments(PARSE_ARGV 3 ARG "" "ADAPTER;CAPABILITIES_DIRECTORY;PROJECT_LICENSE"
+    cmake_parse_arguments(PARSE_ARGV 3 ARG "" "ADAPTER;CAPABILITIES_DIRECTORY;PROJECT_LICENSE;SESSION_CHAT_ASSET"
         "HELPERS;INDEX_ARGUMENTS;FINALIZE_COMMAND;FINALIZE_DEPENDS")
     if(ARG_UNPARSED_ARGUMENTS OR ARG_KEYWORDS_MISSING_VALUES OR
        NOT DEFINED ARG_ADAPTER OR ARG_ADAPTER STREQUAL "")
@@ -232,6 +232,17 @@ function(logonomic_cli_addon_add_package target package_id out_directory)
     endif()
     set(package_files)
     set(copy_directories)
+    if(DEFINED ARG_SESSION_CHAT_ASSET)
+        if(NOT ARG_SESSION_CHAT_ASSET MATCHES "^assets/([a-zA-Z0-9_-]+/)*session_chat_native_endpoint\\.mjs$")
+            message(FATAL_ERROR "SESSION_CHAT_ASSET must name the shared endpoint below assets/.")
+        endif()
+        set(chat_asset "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/session_chat_native_endpoint.mjs")
+        list(APPEND package_files "${chat_asset}")
+        cmake_path(GET ARG_SESSION_CHAT_ASSET PARENT_PATH chat_asset_directory)
+        list(APPEND copy_directories
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${package_directory}/${chat_asset_directory}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${chat_asset}" "${package_directory}/${ARG_SESSION_CHAT_ASSET}")
+    endif()
     set(input_directories assets capabilities provenance notices)
     set(input_command "${CMAKE_COMMAND}")
     set(input_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/package_inputs.cmake")

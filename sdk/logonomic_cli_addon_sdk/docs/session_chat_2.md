@@ -263,3 +263,66 @@ interleavings, known and uncertain outcomes, and socket cleanup. It is a
 native-protocol stand-in fixture; it does not establish compatibility with a
 stock provider executable. Provider-native fixtures and installed-package/native
 execution remain separate evidence.
+
+### Native JavaScript endpoint
+
+`runtime/session_chat_native_endpoint.mjs` is the provider-neutral server side
+for native JavaScript extension runtimes. It runs inside the existing native
+process; it is not a model runtime or a history reader. Packages select its
+managed destination with the optional
+`logonomic_cli_addon_add_package(... SESSION_CHAT_ASSET
+assets/session_chat_native_endpoint.mjs)` argument. A provider-specific nested
+asset directory is also supported. The package index seals the SDK-owned file
+with the rest of the package, and providers declare that path in managed assets.
+
+`start_native_chat_endpoint({registration_file,list,open})` creates one private
+loopback registration. `list(payload,authority)` returns the v2 list result.
+`open(payload,authority,emit,signal)` returns a view with `result`, `close`, and
+the supported `submit`, `respond`, `app_action`, `read_resource` callbacks.
+The provider selects and captures its own native conversation before returning
+an available view. `authority` contains the host's provider session ID and
+transition nonce. The endpoint requires that same authority on every later
+view command; the provider also checks native activation identity.
+
+Mutation callbacks receive `{signal,dispatched}`. Call `dispatched()` immediately
+before the native mutation, after native target/request validation and any input
+acquisition. A throw after that boundary is uncertain. Only a native
+acknowledgment can establish acceptance. A void API or a request disappearing
+does not establish an accepted receipt. A native operation that outlives the
+60-second transport deadline continues occupying its finite pending slot until
+it settles; a late explicit receipt is retained for identical retries. Closing
+a view detaches its observer without stopping native work.
+
+`Native_chat_projection` compares provider-owned ordered records and pending
+requests. `publish(records,requests,state)` emits ordered changes and advances
+request revisions, including after withdrawal. `data(record,value)` moves
+structured values larger than 16 KiB into an opaque JSON resource.
+`resource(bytes,mime_type)` captures immutable bytes;
+`read_resource(payload)` supplies the bounded public reader. Call `reset()`
+before remapping native resources for a new view generation. Reset clears old
+resource authority and issues new IDs; it does not refresh native history.
+`fail(reason)` retires the projection; `close()` detaches it without a native
+stop operation.
+
+The server bounds frames and queued writes to 16 MiB, projected state to 8 MiB,
+concurrent sockets to 256, live views to 128, retained stream identities to
+4,096, operations to 1,024 per view and pending operations to 32 per view.
+Projection bounds are 16,384 records, 128 pending requests, 256 lifetime
+resources and 64 MiB retained resource bytes. Overflow fails explicitly.
+The native provider must additionally bound its acquisition and event state.
+
+Registration is an atomic private-file replacement with fresh random instance
+credentials. An inherited process marker prevents a descendant native CLI from
+claiming its parent's launch binding. There is no persistent owner lock to
+survive an abrupt extension-process exit. A native loader's legitimate
+replacement gets fresh endpoint authority; already captured connections cannot
+reconnect to that replacement. Closing a registration removes only the
+instance's own file.
+
+`tests/session_chat_native_endpoint_tests.mjs` exercises the shipped module's
+protocol, replay, captured authority, opaque resources, reset, descendant
+ownership, late native acceptance and loader replacement. Provider package
+gates can register this test with their provider prefix. Test-only helpers in
+`tests/support/native_chat_{client.mjs,host.cpp}` let native-event fixtures cross
+the actual packaged adapter and SDK host protocol. These tests are separate
+from stock-runtime and desktop-renderer qualification.
