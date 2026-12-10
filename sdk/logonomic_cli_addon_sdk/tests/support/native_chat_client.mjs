@@ -90,9 +90,11 @@ export async function package_host(driver, directory, platform)
     };
 }
 
-export function chat_target(registration_file, platform, working_directory)
+export function chat_target(registration_file, platform, working_directory, launcher_argv = ["native-chat-fixture"])
 {
-    return { session: { provider_session_id: "native-session", working_directory, launcher_argv: [],
+    // Public targets require a nonempty launcher. This helper models a native
+    // fixture; provider callers can supply its original launcher arguments.
+    return { session: { provider_session_id: "native-session", working_directory, launcher_argv,
         launch_environment: { platform, effective_environment: {} } },
     correlation: { version: 1, transition_nonce: "a".repeat(32) }, binding: { registration_file } };
 }
