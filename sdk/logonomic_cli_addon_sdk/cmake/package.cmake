@@ -173,6 +173,7 @@ endfunction()
 # logonomic_cli_addon_add_package(<target> <package_id> <out_directory>
 #     ADAPTER <target> [HELPERS <targets>...] [INDEX_ARGUMENTS <arguments>...]
 #     [CAPABILITIES_DIRECTORY <absolute-directory>] [PROJECT_LICENSE <file>]
+#     [SESSION_CHAT_ASSET <assets-relative-endpoint-path>]
 #     [FINALIZE_COMMAND <command>...] [FINALIZE_DEPENDS <file-or-target>...])
 # PROJECT_LICENSE copies that file to notices/LICENSE before indexing. Relative
 # paths are resolved in the calling source directory.
@@ -233,7 +234,9 @@ function(logonomic_cli_addon_add_package target package_id out_directory)
     set(package_files)
     set(copy_directories)
     if(DEFINED ARG_SESSION_CHAT_ASSET)
-        if(NOT ARG_SESSION_CHAT_ASSET MATCHES "^assets/([a-zA-Z0-9_-]+/)*session_chat_native_endpoint\\.mjs$")
+        # Native extension layouts can use dotted directory names. Keep every
+        # component nonempty and exclude dot segments and trailing-dot aliases.
+        if(NOT ARG_SESSION_CHAT_ASSET MATCHES "^assets/([a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*/)*session_chat_native_endpoint\\.mjs$")
             message(FATAL_ERROR "SESSION_CHAT_ASSET must name the shared endpoint below assets/.")
         endif()
         set(chat_asset "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/session_chat_native_endpoint.mjs")

@@ -272,8 +272,12 @@ process; it is not a model runtime or a history reader. Packages select its
 managed destination with the optional
 `logonomic_cli_addon_add_package(... SESSION_CHAT_ASSET
 assets/session_chat_native_endpoint.mjs)` argument. A provider-specific nested
-asset directory is also supported. The package index seals the SDK-owned file
-with the rest of the package, and providers declare that path in managed assets.
+asset directory is also supported, including dotted directory names such as
+`com.github.copilot`. Directory components contain letters, digits, underscores
+and hyphens, with optional dots between nonempty groups of those characters.
+Absolute paths, empty components and dot segments are refused. The package index
+seals the SDK-owned file with the rest of the package, and providers declare that
+path in managed assets.
 
 `start_native_chat_endpoint({registration_file,list,open})` creates one private
 loopback registration. `list(payload,authority)` returns the v2 list result.
