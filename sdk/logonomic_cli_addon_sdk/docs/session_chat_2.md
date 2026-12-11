@@ -308,6 +308,15 @@ resource authority and issues new IDs; it does not refresh native history.
 `fail(reason)` retires the projection; `close()` detaches it without a native
 stop operation.
 
+Providers that own distinct request revisions or resource generations can use
+`native_chat_record_changes(records,previous_records,previous_order)` directly.
+It returns copied `records` as a map, their `order`, and only the record upserts
+or text appends. The caller admits unique record identities, applies its existing
+bounds, and retains removal, request, resource and stream-state publication.
+Predecessors are indexed once per update. Unmoved records with only an added
+text suffix use `append_text` up to 16 KiB of UTF-8; other changes retain an
+ordered upsert and advance the record revision.
+
 The server bounds frames and queued writes to 16 MiB, projected state to 8 MiB,
 concurrent sockets to 256, live views to 128, retained stream identities to
 4,096, operations to 1,024 per view and pending operations to 32 per view.

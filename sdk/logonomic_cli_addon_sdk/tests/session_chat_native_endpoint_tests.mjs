@@ -25,7 +25,79 @@ const state = { features: [{ id: "text", available: true }], input_available: tr
     history_complete: true, history_coverage: "complete" };
 const record = { id: "native-message:0", message_id: "native-message", turn_id: "", role: "assistant",
     phase: "unknown", revision: 1, state: "in_progress", kind: "markdown", label: "", text: "hello", tool_call_id: "", data: {} };
+
+function ordered_record_updates()
+{
+    const events = [];
+    const view = new Native_chat_projection(event => events.push(event));
+    let presented = [];
+    function publish(records)
+    {
+        const before = events.length;
+        const source = structuredClone(records);
+        view.publish(records, [], state);
+        assert.deepEqual(records, source, "publishing does not mutate native records");
+        const event = events.length === before ? undefined : events.at(-1);
+        if (event?.reset) presented = [];
+        for (const change of event?.changes ?? []) {
+            if (change.kind === "append_text") {
+                const held = presented.find(item => item.id === change.id);
+                assert(held && change.revision > held.revision);
+                assert(Buffer.byteLength(change.text) <= 16384);
+                held.text += change.text;
+                held.revision = change.revision;
+            }
+            else {
+                const id = change.kind === "upsert" ? change.record.id : change.id;
+                presented = presented.filter(item => item.id !== id);
+                if (change.kind === "upsert") {
+                    const after = change.after_id ? presented.findIndex(item => item.id === change.after_id) : -1;
+                    assert(!change.after_id || after >= 0, "an upsert names an already presented predecessor");
+                    presented.splice(after + 1, 0, structuredClone(change.record));
+                }
+            }
+        }
+        assert.deepEqual(presented.map(item => ({ ...item, revision: 0 })),
+            source.map(item => ({ ...item, revision: 0 })), "wire changes reproduce the exact ordered native content");
+        return event?.changes ?? [];
+    }
+    let a = { ...record, id: "a", text: "A" };
+    const b = { ...record, id: "b", text: "B" }, c = { ...record, id: "c", text: "C" };
+    assert.deepEqual(publish([a, b, c]).map(change => change.after_id), ["", "a", "b"]);
+    assert.deepEqual(publish([a, b, c]), [], "unchanged content does not emit a frame");
+
+    a = { ...a, text: a.text + " Δ🙂" };
+    assert.deepEqual(publish([a, b, c]), [{ kind: "append_text", id: "a", revision: 2, text: " Δ🙂" }]);
+    const boundary = "π".repeat(8192);
+    a = { ...a, text: a.text + boundary };
+    assert.equal(publish([a, b, c])[0].kind, "append_text", "a 16 KiB UTF-8 suffix fits one public chunk");
+    a = { ...a, text: a.text + boundary + "x" };
+    assert.equal(publish([a, b, c])[0].kind, "upsert", "a larger suffix remains a complete native record");
+    a = { ...a, text: a.text + " tail", data: { count: 2, checked: false } };
+    assert.equal(publish([a, b, c])[0].kind, "upsert", "changed typed metadata cannot be hidden behind a text delta");
+    a = { ...a, text: "Native rewrite" };
+    assert.equal(publish([a, b, c])[0].kind, "upsert", "a rewrite replaces the previous text");
+    a = { ...a, text: a.text + " moved" };
+    const moved = publish([c, a, b]);
+    assert.deepEqual(moved.map(change => [change.kind, change.record?.id, change.after_id]),
+        [["upsert", "c", ""], ["upsert", "a", "c"]], "movement preserves the explicit predecessor even with text growth");
+    const d = { ...record, id: "d", text: "Inserted" };
+    assert(publish([c, d, a]).some(change => change.kind === "remove" && change.id === "b"));
+    assert.deepEqual(publish([c, d, a]), []);
+    view.reset();
+    publish([c, a]);
+    assert(presented.every(item => item.revision === 1), "reset starts a fresh record projection");
+    view.close();
+
+    const failed = [];
+    const duplicate = new Native_chat_projection(event => failed.push(event));
+    duplicate.publish([a, a], [], state);
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0].unavailable, "native_chat_record_identity_conflict");
+    assert.equal(duplicate.closed, true, "duplicate record identities still retire the stream");
+}
 try {
+    ordered_record_updates();
     endpoint = await start_native_chat_endpoint({ registration_file,
         list() { return { available: true, candidates: [{ id: "selected", title: "Native" }], cursor: "", more: false }; },
         open(payload, _authority, emit) {

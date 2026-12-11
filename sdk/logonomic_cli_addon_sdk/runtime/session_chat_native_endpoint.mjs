@@ -336,8 +336,41 @@ export async function start_native_chat_endpoint({ registration_file, list, open
     }
 }
 
+/** Diff admitted ordered records without taking ownership of native requests,
+ * resource lifetimes or stream state. Text-only growth uses bounded deltas. */
+export function native_chat_record_changes(records, previous_records, previous_order)
+{
+    const next_records = new Map();
+    const changes = [];
+    const predecessors = new Map(previous_order.map((id, index) => [id, index ? previous_order[index - 1] : ""]));
+    for (let index = 0; index < records.length; ++index) {
+        const item = copy(records[index]);
+        const previous = previous_records.get(item.id);
+        item.revision = previous?.revision ?? 1;
+        const after_id = index ? records[index - 1].id : "";
+        const moved = predecessors.get(item.id) !== after_id;
+        if (!previous || moved || JSON.stringify(item) !== JSON.stringify(previous)) {
+            if (previous) {
+                ++item.revision;
+            }
+            const delta = previous && typeof item.text === "string" && typeof previous.text === "string" &&
+                item.text.startsWith(previous.text) ? item.text.slice(previous.text.length) : "";
+            if (!moved && delta && Buffer.byteLength(delta) <= 16384 &&
+                JSON.stringify({ ...previous, text: "", revision: 0 }) === JSON.stringify({ ...item, text: "", revision: 0 }))
+            {
+                changes.push({ kind: "append_text", id: item.id, revision: item.revision, text: delta });
+            }
+            else {
+                changes.push({ kind: "upsert", record: item, after_id });
+            }
+        }
+        next_records.set(item.id, item);
+    }
+    return { records: next_records, order: records.map(item => item.id), changes };
+}
+
 /** A bounded native projection. Providers map their own native identities and
- * operations; this class only compares ordered records and owns opaque bytes. */
+ * operations; this class compares ordered records and owns opaque bytes. */
 export class Native_chat_projection
 {
     constructor(emit)
@@ -412,28 +445,12 @@ export class Native_chat_projection
             return;
         }
         const reset = this.needs_reset;
-        const changes = [];
-        const next_records = new Map();
-        const next_requests = new Map();
-        const predecessors = new Map(this.order.map((id, index) => [id, index ? this.order[index - 1] : ""]));
-        for (let index = 0; index < records.length; ++index) {
-            const item = copy(records[index]);
-            if (next_records.has(item.id)) {
-                this.fail("native_chat_record_identity_conflict");
-                return;
-            }
-            const previous = this.records.get(item.id);
-            item.revision = previous?.revision ?? 1;
-            const after_id = index ? records[index - 1].id : "";
-            const moved = predecessors.get(item.id) !== after_id;
-            if (!previous || moved || JSON.stringify(item) !== JSON.stringify(previous)) {
-                if (previous) {
-                    ++item.revision;
-                }
-                changes.push({ kind: "upsert", record: item, after_id });
-            }
-            next_records.set(item.id, item);
+        const { changes, records: next_records, order } = native_chat_record_changes(records, this.records, this.order);
+        if (next_records.size !== records.length) {
+            this.fail("native_chat_record_identity_conflict");
+            return;
         }
+        const next_requests = new Map();
         for (const request of requests) {
             const item = copy(request);
             if (next_requests.has(item.id)) {
@@ -462,7 +479,7 @@ export class Native_chat_projection
         }
         this.records = next_records;
         this.requests = next_requests;
-        this.order = records.map(item => item.id);
+        this.order = order;
         const changed_state = JSON.stringify(state) !== JSON.stringify(this.state);
         this.state = copy(state);
         if (reset || changes.length || this.added_resources.length || changed_state) {
