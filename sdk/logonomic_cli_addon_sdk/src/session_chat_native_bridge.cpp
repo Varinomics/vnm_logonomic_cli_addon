@@ -1,5 +1,6 @@
 #include "logonomic_cli_addon/session_chat_native_bridge.h"
 
+#include "logonomic_cli_addon/package_source.h"
 #include "logonomic_cli_addon/session_chat_channel.h"
 #include "logonomic_cli_addon/session_contracts.h"
 
@@ -31,6 +32,20 @@ using Clock = std::chrono::steady_clock;
 using Json = Json_value;
 constexpr std::size_t k_native_frame_bytes = 16 * 1024 * 1024;
 constexpr auto k_native_deadline = std::chrono::seconds(60);
+
+std::optional<std::filesystem::path> registration_path(
+    const Session_chat_target& target, Invocation_context& context, const char* member)
+{
+    if (context.cancel_requested() || !target.binding.is_object() || target.binding.as_object().size() != 1) {
+        return std::nullopt;
+    }
+    const auto* value = target.binding.find(member);
+    if (!value || !value->is_string() || value->as_string().find('\0') != std::string::npos) {
+        return std::nullopt;
+    }
+    const auto path = path_from_utf8(value->as_string());
+    return path.is_absolute() ? std::optional(path) : std::nullopt;
+}
 
 std::string text(const Json& value, const char* name)
 {
@@ -616,6 +631,19 @@ struct Stream : std::enable_shared_from_this<Stream>
 };
 
 } // namespace
+
+std::optional<std::filesystem::path> session_chat_registration_file(
+    const Session_chat_target& target, Invocation_context& context)
+{
+    return registration_path(target, context, "registration_file");
+}
+
+std::optional<std::filesystem::path> session_chat_registration_directory(
+    const Session_chat_target& target, Invocation_context& context)
+{
+    const auto directory = registration_path(target, context, "directory");
+    return directory ? std::optional(*directory / "native-chat.json") : std::nullopt;
+}
 
 struct Session_chat_native_bridge::Impl
 {

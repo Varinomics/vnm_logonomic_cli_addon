@@ -10,6 +10,13 @@
 
 namespace logonomic::cli_addon {
 
+/// Strict readers for the two native bridge binding shapes. Providers select
+/// their launch contract; directory bindings resolve to native-chat.json.
+std::optional<std::filesystem::path> session_chat_registration_file(
+    const Session_chat_target& target, Invocation_context& context);
+std::optional<std::filesystem::path> session_chat_registration_directory(
+    const Session_chat_target& target, Invocation_context& context);
+
 /// Adapter-side infrastructure for a provider-owned native integration. The
 /// provider resolves its private launch binding; this class never discovers a
 /// provider, reads a transcript, selects a native session, or creates an endpoint.

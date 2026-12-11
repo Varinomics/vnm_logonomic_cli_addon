@@ -1,9 +1,14 @@
 #include "session_chat_native_fixture.h"
 
+#include "logonomic_cli_addon/package_source.h"
 #include "logonomic_cli_addon/session_chat_channel.h"
 
+#include <filesystem>
 #include <iostream>
 #include <map>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -25,6 +30,47 @@ addon::Session_chat_target target()
     result.correlation.transition_nonce = std::string(32, 'd');
     result.binding = json(R"({"registration":"provider-owned"})");
     return result;
+}
+
+void registration_bindings()
+{
+    const auto directory = std::filesystem::temp_directory_path() / addon::path_from_utf8("native chat-μ");
+    const auto file = directory / "native-chat.json";
+    const std::pair<const char*, addon::Session_chat_native_bridge::Registration> readers[]{
+        {"registration_file", addon::session_chat_registration_file},
+        {"directory",         addon::session_chat_registration_directory},
+    };
+    for (const auto& [member, reader] : readers) {
+        Context context("open", Json::object());
+        auto selected = target();
+        const bool from_directory = std::string_view(member) == "directory";
+        auto binding = Json::object();
+        binding.set(member, Json(addon::path_to_utf8(from_directory ? directory : file)));
+        selected.binding = binding;
+        require(reader(selected, context) == file,
+            "native registration readers must preserve absolute UTF-8 paths and the directory filename");
+
+        for (const auto& invalid : {Json(), Json::array(), Json::object()}) {
+            selected.binding = invalid;
+            require(!reader(selected, context), "native registration requires exactly one binding member");
+        }
+        for (const auto& invalid : {Json(3), Json(""), Json("relative/registration.json"),
+                 Json(std::string("/native/chat\0.json", 18))})
+        {
+            selected.binding = Json::object();
+            selected.binding.set(member, invalid);
+            require(!reader(selected, context), "native registration requires an absolute path without NUL");
+        }
+        selected.binding = binding;
+        selected.binding.set("extra", Json(true));
+        require(!reader(selected, context), "native registration must reject additional binding members");
+        selected.binding = Json::object();
+        selected.binding.set(from_directory ? "registration_file" : "directory", Json(addon::path_to_utf8(file)));
+        require(!reader(selected, context), "native registration must retain the provider's selected binding shape");
+        selected.binding = binding;
+        context.cancelled = true;
+        require(!reader(selected, context), "cancelled native registration must not acquire a path");
+    }
 }
 
 Json features()
@@ -1110,6 +1156,7 @@ int main()
 {
     try {
         Network network;
+        registration_bindings();
         captured_selection_and_endpoint();
         ordered_full_v2_and_bounded_resources();
         withdrawal_reset_and_outstanding_read();
