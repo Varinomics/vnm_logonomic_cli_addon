@@ -2,6 +2,7 @@
 #include "logonomic_cli_addon/stored_usage_accounting.h"
 #include "logonomic_cli_addon/package_source.h"
 #include "strict_json.h"
+#include "usage_date_p.h"
 #include "usage_cache_p.h"
 #include "usage_repository_p.h"
 
@@ -93,28 +94,6 @@ bool read_nullable_key(
         output = value->as_string();
     }
     return true;
-}
-
-bool valid_date(std::string_view text)
-{
-    if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
-        return false;
-    }
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        if (index != 4 && index != 7 && (text[index] < '0' || text[index] > '9')) {
-            return false;
-        }
-    }
-    const int year  = (text[0] - '0') * 1000 + (text[1] - '0') * 100 + (text[2] - '0') * 10 + text[3] - '0';
-    const int month = (text[5] - '0') * 10 + text[6] - '0';
-    const int day   = (text[8] - '0') * 10 + text[9] - '0';
-    if (year == 0 || month < 1 || month > 12) {
-        return false;
-    }
-    constexpr int k_month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    const int last = k_month_days[month - 1] + (month == 2 && leap ? 1 : 0);
-    return day >= 1 && day <= last;
 }
 
 // Persisted accounting and public observations are distinct current records.
@@ -264,7 +243,7 @@ std::optional<Usage_record> decode_record(
             "aggregate_evidence", "capabilities"}) ||
         (contract == Usage_record_contract::STORED_ACCOUNTING &&
             (value.find("aggregate_evidence") || value.find("capabilities"))) ||
-        id == nullptr || !valid_key(*id) || date == nullptr || !valid_date(*date) || !total || !parsed_semantics)
+        id == nullptr || !valid_key(*id) || date == nullptr || !usage_date_detail::parse(*date) || !total || !parsed_semantics)
     {
         fail(out_failure, "usage record identity, date, total or semantics is invalid");
         return std::nullopt;
