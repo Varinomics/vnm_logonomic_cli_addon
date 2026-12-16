@@ -1,6 +1,7 @@
 #include "logonomic_cli_addon/usage_lifetime_summary.h"
 
 #include "strict_json.h"
+#include "usage_date_p.h"
 
 #include <algorithm>
 #include <set>
@@ -40,27 +41,6 @@ bool valid_digest(std::string_view value)
         std::all_of(value.begin(), value.end(), [](char ch) {
             return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
         });
-}
-
-bool valid_date(std::string_view text)
-{
-    if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
-        return false;
-    }
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        if (index != 4 && index != 7 && (text[index] < '0' || text[index] > '9')) {
-            return false;
-        }
-    }
-    const int year = (text[0] - '0') * 1000 + (text[1] - '0') * 100 + (text[2] - '0') * 10 + text[3] - '0';
-    const int month = (text[5] - '0') * 10 + text[6] - '0';
-    const int day = (text[8] - '0') * 10 + text[9] - '0';
-    if (year == 0 || month < 1 || month > 12) {
-        return false;
-    }
-    constexpr int k_month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    return day >= 1 && day <= k_month_days[month - 1] + (month == 2 && leap ? 1 : 0);
 }
 
 bool valid_source_profile(const Account_context& account)
@@ -159,7 +139,7 @@ std::optional<Usage_lifetime_summary> decode_usage_lifetime_summary_result(
         !digest || !valid_digest(*digest) || !principal || *principal != "unknown" ||
         !version || (!version->is_null() && (!version->is_integer() || version->as_integer() < 0 ||
             version->as_integer() > k_max_exact_integer)) ||
-        !date || (!date->is_null() && (!date->is_string() || !valid_date(date->as_string()))) ||
+        !date || (!date->is_null() && (!date->is_string() || !usage_date_detail::parse(date->as_string()))) ||
         !models || models->as_array().size() > k_max_usage_lifetime_models)
     {
         fail(out_failure, "usage lifetime summary metadata or source profile is invalid");

@@ -1,6 +1,7 @@
 #include "logonomic_cli_addon/usage_temporal.h"
 
 #include "strict_json.h"
+#include "usage_date_p.h"
 #include "usage_temporal_p.h"
 
 #include <algorithm>
@@ -42,22 +43,10 @@ int decimal(std::string_view text)
     return value;
 }
 
-bool valid_date(std::string_view text, bool allow_year_zero = false)
-{
-    if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
-        return false;
-    }
-    const int year  = decimal(text.substr(0, 4));
-    const int month = decimal(text.substr(5, 2));
-    const int day   = decimal(text.substr(8, 2));
-    return (year > 0 || (allow_year_zero && year == 0)) && month > 0 && day > 0 &&
-        std::chrono::year_month_day{std::chrono::year(year),
-            std::chrono::month(static_cast<unsigned>(month)), std::chrono::day(static_cast<unsigned>(day))}.ok();
-}
-
 bool valid_instant(std::string_view text)
 {
-    if (text.size() < 20 || !valid_date(text.substr(0, 10), true) ||
+    const auto date = usage_date_detail::parse(text.substr(0, 10), usage_date_detail::Year_zero::ALLOW);
+    if (text.size() < 20 || !date ||
         (text[10] != 'T' && text[10] != 't') || text[13] != ':' || text[16] != ':')
     {
         return false;
@@ -96,10 +85,7 @@ bool valid_instant(std::string_view text)
     if (second != 60) return true;
     // Check the RFC 3339 leap-second position in UTC without changing the
     // original representation or freezing a table of future announcements.
-    const std::chrono::year_month_day date{std::chrono::year(decimal(text.substr(0, 4))),
-        std::chrono::month(static_cast<unsigned>(decimal(text.substr(5, 2)))),
-        std::chrono::day(static_cast<unsigned>(decimal(text.substr(8, 2))))};
-    const auto utc = std::chrono::sys_days{date} + std::chrono::hours(hour) + std::chrono::minutes(minute - offset_minutes);
+    const auto utc = std::chrono::sys_days{*date} + std::chrono::hours(hour) + std::chrono::minutes(minute - offset_minutes);
     const auto utc_day = std::chrono::floor<std::chrono::days>(utc);
     const std::chrono::year_month_day utc_date{utc_day};
     const std::chrono::year_month_day_last month_end{utc_date.year(), std::chrono::month_day_last{utc_date.month()}};
@@ -161,7 +147,7 @@ std::optional<std::vector<Usage_temporal_portion>> decode_portions(
             (*basis == "instant" ?
                 strict::unexpected_member(row, {"basis", "instant", "total_tokens"}) || !instant || !valid_instant(*instant) :
                 *basis != "source-calendar" || strict::unexpected_member(row, {"basis", "date", "calendar", "total_tokens"}) ||
-                !date || !valid_date(*date) || !calendar || !valid_key(*calendar)))
+                !date || !usage_date_detail::parse(*date) || !calendar || !valid_key(*calendar)))
         {
             fail(out_failure, "usage temporal portion is invalid or exceeds its parent amount");
             return std::nullopt;
