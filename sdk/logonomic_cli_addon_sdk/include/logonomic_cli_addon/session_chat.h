@@ -30,6 +30,7 @@ inline constexpr std::size_t k_max_session_chat_label_bytes = 1024;
 inline constexpr std::size_t k_max_session_chat_text_chunk_bytes = 16384;
 inline constexpr std::size_t k_max_session_chat_data_bytes = 16384;
 inline constexpr std::size_t k_max_session_chat_submit_bytes = 49152;
+inline constexpr std::size_t k_max_session_chat_note_bytes = 16384;
 inline constexpr std::size_t k_max_session_chat_batch_bytes = 98304;
 inline constexpr std::size_t k_max_session_chat_resource_chunk_bytes = 32768;
 inline constexpr std::size_t k_max_session_chat_resource_bytes = 64 * 1024 * 1024;
@@ -239,6 +240,9 @@ struct Session_chat_submit_request
     std::string stream_id;
     std::string operation_id;
     std::vector<Session_chat_input> inputs;
+    /// The host's words for the model beside the inputs; empty: none. Present
+    /// only while session-chat-note@1 is live.
+    std::string note;
 };
 
 enum class Session_chat_response_kind { ANSWER, CANCEL };

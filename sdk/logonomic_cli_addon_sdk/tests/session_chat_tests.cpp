@@ -182,6 +182,17 @@ void contracts()
     require(!addon::decode_session_chat_submit_request(submit, &failure), "human input has its independent 48KiB limit");
     submit = addon::encode_session_chat_submit_request(text_request(std::string(32, 'b'), std::string("a\0b", 3)));
     require(!addon::decode_session_chat_submit_request(submit, &failure), "human input cannot contain NUL");
+    auto noted = text_request(std::string(32, 'b'), "Continue.");
+    require(!addon::encode_session_chat_submit_request(noted).find("note"),
+        "a package without notes receives the submit request it knows");
+    noted.note = "Order 3 was confirmed.";
+    const auto carried = addon::decode_session_chat_submit_request(
+        addon::encode_session_chat_submit_request(noted), &failure);
+    require(carried && carried->note == noted.note && carried->inputs.size() == 1 &&
+        carried->inputs[0].text == "Continue.", "the host's note stays apart from what the person wrote");
+    noted.note.assign(16385, 'x');
+    require(!addon::decode_session_chat_submit_request(addon::encode_session_chat_submit_request(noted), &failure),
+        "a note has its own bound");
     for (auto disposition : {addon::Session_chat_disposition::ACCEPTED, addon::Session_chat_disposition::REJECTED,
             addon::Session_chat_disposition::UNAVAILABLE, addon::Session_chat_disposition::UNCERTAIN})
     {

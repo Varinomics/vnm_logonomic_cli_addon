@@ -114,7 +114,8 @@ interrupt operation. Answers are never converted to ordinary prompt text.
 `mime_type`. Paths originate from the host's native attachment selection. A
 widget or embedded page cannot turn an arbitrary path into an approved attachment.
 The provider maps supported inputs to native semantics without manufacturing a
-second provider session.
+second provider session. With [session-chat-note@1](session_chat_note_1.md) the
+host can add a note of its own for the model.
 
 Features are `{id,available}` or `{id,available:false,reason}`. Absent IDs are
 unavailable. The vocabulary distinguishes rendering from native input:

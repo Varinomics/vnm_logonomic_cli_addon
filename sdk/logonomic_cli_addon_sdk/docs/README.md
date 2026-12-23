@@ -51,7 +51,8 @@ and [startup observation](startup_observer_1.md). Conversation export covers
 [recording its prepared source](conversation_export_2.md).
 [Live session chat](session_chat_2.md) exposes native rich conversation events,
 structured requests, bounded resources and provider-owned app actions for an
-explicitly selected live conversation.
+explicitly selected live conversation. A [note of the host](session_chat_note_1.md)
+can travel to the model with a person's message.
 
 **Run structured or delegated tasks.** Read [structured sessions](structured_session_3.md),
 [text-only authoring](authoring_session_1.md),

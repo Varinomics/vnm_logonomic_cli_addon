@@ -1057,14 +1057,19 @@ Json_value encode_session_chat_submit_request(const Session_chat_submit_request&
         inputs.push_back(std::move(value));
     }
     result.set("inputs", std::move(inputs));
+    if (!request.note.empty()) {
+        result.set("note", Json_value(request.note));
+    }
     return result;
 }
 std::optional<Session_chat_submit_request> decode_session_chat_submit_request(
     const Json_value& payload, Contract_failure* failure)
 {
     Session_chat_submit_request result;
-    if (!object_members(payload, {"stream_id", "operation_id", "inputs"}, failure) ||
-        !mutation_identity(payload, result.stream_id, result.operation_id, failure))
+    if (!object_members(payload, {"stream_id", "operation_id", "inputs", "note"}, failure) ||
+        !mutation_identity(payload, result.stream_id, result.operation_id, failure) ||
+        (payload.find("note") &&
+            !text_member(payload, "note", k_max_session_chat_note_bytes, false, result.note, failure)))
     {
         return std::nullopt;
     }
