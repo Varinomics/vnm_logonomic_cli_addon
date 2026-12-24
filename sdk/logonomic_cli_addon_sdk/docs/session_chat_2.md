@@ -59,7 +59,8 @@ data uses `tool_input`, `tool_result`, `metadata`, `csp`, `permissions`,
 - `reset` retires the previous projection and its request, resource and widget authority.
 - `upsert` carries a record and `after_id`; empty predecessor inserts at the beginning.
 - `append_text` carries block ID, revision and a nonempty UTF-8 text chunk.
-- `remove` carries a block ID.
+- `remove` carries a block ID. The ID may return with an `upsert`, with
+  revisions of its own. While a block is there, its revision never falls.
 - `request_upsert` carries a native pending request.
 - `request_remove` carries a resolved or withdrawn native request ID.
 

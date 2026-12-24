@@ -75,6 +75,8 @@ void apply(std::vector<Record>& records, const Change& change)
         found->revision = change.revision;
         return;
     }
+    require(found == records.end() || change.kind == Kind::REMOVE || change.record.revision >= found->revision,
+        "a revision never falls while the record is there");
     if (found != records.end()) records.erase(found);
     if (change.kind == Kind::REMOVE) return;
     auto position = records.begin();
@@ -279,6 +281,28 @@ void coalescing_preserves_unacknowledged_page()
     for (const auto& change : first->changes) apply(seen, change);
     drain(channel, context, seen, first->cursor);
     require(seen == native, "acknowledging the retained page must converge to the latest canonical native state without lost text");
+}
+
+// A program can remove a block and use its ID again, with revisions from the start.
+void a_block_that_returned_between_two_pages_arrives()
+{
+    Context context;
+    addon::Session_chat_channel channel(stream);
+    auto streamed = record("block", "The first tex");
+    streamed.revision = 20;
+    require(channel.replace_records({streamed}), "a streamed block is valid");
+    std::vector<Record> seen;
+    auto cursor = drain(channel, context, seen);
+    for (const auto* text : {"", "The first text and another"}) {
+        require(channel.replace_records({record("message", "The first text")}), "the finished message replaces the streamed block");
+        const std::vector<Record> native{record("message", "The first text"), record("block", text)};
+        require(channel.replace_records(native), "the next block may have the ID of the last one");
+        cursor = drain(channel, context, seen, cursor);
+        require(seen == native, "both changes arrive, however late they are observed");
+        streamed.text = "The first tex";
+        require(channel.replace_records({record("message", "The first text"), streamed}), "the block streams again");
+        cursor = drain(channel, context, seen, cursor);
+    }
 }
 
 void coalesced_revisions_cannot_exceed_the_exposed_state_bound()
@@ -708,6 +732,7 @@ int main(int argc, char** argv)
             private_authority_is_redacted();
             pagination_and_reconciliation();
             coalescing_preserves_unacknowledged_page();
+            a_block_that_returned_between_two_pages_arrives();
             coalesced_revisions_cannot_exceed_the_exposed_state_bound();
             native_events_and_cancellation();
             submission_admission();

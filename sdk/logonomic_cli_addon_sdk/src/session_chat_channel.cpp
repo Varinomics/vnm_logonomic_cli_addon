@@ -180,13 +180,16 @@ std::optional<Session_chat_change> next_change(const Projection& shown, const Pr
             return change;
         }
     }
-    std::unordered_set<std::string_view> desired_ids;
-    desired_ids.reserve(desired.records.size());
+    std::unordered_map<std::string_view, std::uint64_t> desired_revisions;
+    desired_revisions.reserve(desired.records.size());
     for (const auto& record : desired.records) {
-        desired_ids.insert(record.id);
+        desired_revisions.emplace(record.id, record.revision);
     }
     for (const auto& record : shown.records) {
-        if (!desired_ids.contains(record.id)) {
+        // A provider can remove a block and use its ID again. When both came
+        // unseen, only the revision that starts over still tells of the removal.
+        const auto current = desired_revisions.find(record.id);
+        if (current == desired_revisions.end() || current->second < record.revision) {
             Session_chat_change change;
             change.kind = Session_chat_change_kind::REMOVE;
             change.id = record.id;
