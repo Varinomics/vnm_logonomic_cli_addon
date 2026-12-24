@@ -90,11 +90,15 @@ Json features()
     ])");
 }
 
-Json state(bool complete = true)
+Json state(bool complete = true, bool busy = false)
 {
     auto result = json(R"({"input_available":true,"history_complete":false,"history_coverage":"retained_window"})");
     result.set("features", features());
     result.set("history_complete", Json(complete));
+    if (busy) {
+        result.set("input_available", Json(false));
+        result.set("input_reason", Json("native_turn_busy"));
+    }
     return result;
 }
 
@@ -200,14 +204,15 @@ struct Harness
             "native open must preserve selection, title and subscription identities");
     }
 
-    void emit(Json changes = Json::array(), Json resources = Json::array(), bool reset = false, bool complete = true)
+    void emit(Json changes = Json::array(), Json resources = Json::array(), bool reset = false, bool complete = true,
+        bool busy = false)
     {
         auto frame = Json::object();
         frame.set("sequence", Json(++sequence));
         frame.set("changes", std::move(changes));
         frame.set("resources", std::move(resources));
         frame.set("reset", Json(reset));
-        frame.set("state", state(complete));
+        frame.set("state", state(complete, busy));
         watch.send(frame, 31);
     }
 
@@ -580,6 +585,34 @@ void reset(Harness& h)
     h.emit(changes, Json::array(), true);
     h.until([&] { return h.projection.records == std::vector<Record>{marker} &&
         h.projection.requests.empty() && !h.projection.state.more; });
+}
+
+// A message that waits for the end of an answer is submitted once input is
+// available. What became of that answer has to be known by then.
+void the_outcome_of_an_answer_comes_before_its_end()
+{
+    Harness h;
+    h.open();
+    auto answer = snapshot().records.front();
+    std::string previous;
+    for (unsigned turn = 0; turn != 32; ++turn) {
+        h.emit(Json::array(), Json::array(), false, true, true);
+        while (h.projection.state.input_available || h.projection.cursor.empty()) succeeded(h.observe());
+        answer.id = "answer-" + std::to_string(turn);
+        auto changes = Json::array();
+        changes.push_back(upsert(wire_block(answer, "text"), previous));
+        previous = answer.id;
+        Call observing(h.bridge, "observe",
+            addon::encode_session_chat_observe_request({stream_id, h.projection.cursor, 3}));
+        h.emit(changes);
+        const auto batch = addon::decode_session_chat_batch(succeeded(observing.finish()), nullptr);
+        require(batch.has_value(), "utility emitted an invalid public v2 page");
+        h.projection.apply(*batch);
+        const auto& records = h.projection.records;
+        require(!h.projection.state.input_available || (!records.empty() && records.back().id == answer.id),
+            "input was available before the end of the answer was told");
+        while (!h.projection.state.input_available) succeeded(h.observe());
+    }
 }
 
 void withdrawal_reset_and_outstanding_read()
@@ -1159,6 +1192,7 @@ int main()
         registration_bindings();
         captured_selection_and_endpoint();
         ordered_full_v2_and_bounded_resources();
+        the_outcome_of_an_answer_comes_before_its_end();
         withdrawal_reset_and_outstanding_read();
         ordered_request_withdrawal_in_one_frame();
         strict_native_watch_failure();

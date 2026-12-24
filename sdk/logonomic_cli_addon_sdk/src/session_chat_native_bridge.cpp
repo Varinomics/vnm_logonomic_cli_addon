@@ -511,22 +511,27 @@ struct Stream : std::enable_shared_from_this<Stream>
             records.insert(after, std::move(change->record));
             if (records.size() > k_max_session_chat_retained_records) return false;
         }
+        std::optional<Session_chat_batch> decoded;
         if (state) {
             auto payload = *state;
             if (!payload.is_object()) return false;
             payload.set("cursor", Json(""));
             payload.set("changes", Json::array());
             payload.set("more", Json(false));
-            const auto decoded = decode_session_chat_batch(payload, nullptr);
+            decoded = decode_session_chat_batch(payload, nullptr);
             if (!decoded) return false;
             channel->set_features(decoded->features);
-            channel->set_input_available(decoded->input_available, decoded->input_reason);
             channel->set_history_state(decoded->history_complete, decoded->history_coverage);
+        }
+        if (!channel->replace_records(records)) return false;
+        if (decoded) {
+            // An observer can wake in between. It never learns that input is
+            // available before what the same event says of the last answer.
+            channel->set_input_available(decoded->input_available, decoded->input_reason);
             result.features = decoded->features;
             result.input_available = decoded->input_available;
             result.input_reason = decoded->input_reason;
         }
-        if (!channel->replace_records(records)) return false;
         const auto publish_requests = [&] {
             std::vector<Session_chat_pending_request> pending;
             for (const auto& [id, request] : requests) pending.push_back(request);

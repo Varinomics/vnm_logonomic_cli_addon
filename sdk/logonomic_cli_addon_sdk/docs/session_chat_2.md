@@ -130,6 +130,15 @@ host and renderer use the input-specific capabilities for attachment choices.
 Native readiness can disable the composer independently of pending-request
 response readiness.
 
+A provider that takes no message while it works on an answer says so with the
+`input_reason` `native_turn_busy`, and refuses a submission that crosses with the
+beginning of a turn with the same reason. The host may then keep messages of the
+person and submit them, each under an ID of its own, once input is available
+again. With another reason the host cannot know when that will be. When an
+answer fails, its `failed` record is there before input is available again, so
+that the host knows of it before it submits the next message. A provider that
+takes a message into the running answer leaves input available.
+
 ## Resources and widget actions
 
 Resources are opaque immutable `{id,version,mime_type,byte_length}` references.
