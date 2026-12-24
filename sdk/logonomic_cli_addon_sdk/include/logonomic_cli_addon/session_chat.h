@@ -105,6 +105,9 @@ struct Session_chat_open_request
     Session_chat_target target;
     std::string subscription_id;
     std::string conversation_id;
+    /// Asks for the program's activity in every batch. Set only while
+    /// session-chat-activity@1 is live.
+    bool activity = false;
 };
 
 struct Session_chat_open_result
@@ -221,6 +224,8 @@ struct Session_chat_batch
     std::vector<Session_chat_feature> features;
     bool input_available = false;
     std::string input_reason;
+    /// Whether the program works on an answer; only if the open request asked.
+    std::optional<bool> working;
 };
 
 struct Session_chat_close_request { std::string stream_id; };

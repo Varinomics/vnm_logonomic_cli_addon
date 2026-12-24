@@ -172,6 +172,10 @@ void contracts()
     require(addon::decode_session_chat_open_request(open, &failure).has_value(), "complete exact target must decode");
     open.find("correlation")->set("transition_nonce", addon::Json_value("native-thread"));
     require(!addon::decode_session_chat_open_request(open, &failure), "native id is not a transition nonce");
+    require(!open.find("activity"), "a package without activity receives the open request it knows");
+    const auto active = addon::decode_session_chat_open_request(
+        addon::encode_session_chat_open_request({target(), stream, "native-thread", true}), &failure);
+    require(active && active->activity, "the host asks for the program's activity when it opens a conversation");
     auto observe = addon::encode_session_chat_observe_request({stream, {}});
     observe.set("limit", addon::Json_value(17));
     require(!addon::decode_session_chat_observe_request(observe, &failure), "wire pages are bounded to sixteen changes");
@@ -254,6 +258,16 @@ void pagination_and_reconciliation()
     auto readiness = channel.observe(context, {stream, cursor}, &failure);
     require(readiness && readiness->changes.empty() && readiness->cursor == cursor && !readiness->input_available,
         "readiness-only event changes no transcript cursor or record");
+    require(!addon::encode_session_chat_batch(*readiness).find("working"),
+        "a host that did not ask for the program's activity receives the batch it knows");
+    for (const bool working : {true, false}) {
+        channel.set_working(working);
+        const auto activity = channel.observe(context, {stream, cursor}, &failure);
+        const auto carried  = activity
+            ? addon::decode_session_chat_batch(addon::encode_session_chat_batch(*activity), &failure) : std::nullopt;
+        require(carried && carried->working == working && carried->changes.empty() && carried->cursor == cursor &&
+            !carried->input_available, "the program's activity arrives without a record and says nothing about input");
+    }
     channel.set_features({{"input_text", true, {}}});
     channel.set_input_available(true);
     auto next = channel.observe(context, {stream, cursor}, &failure);

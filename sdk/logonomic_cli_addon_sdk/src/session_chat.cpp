@@ -881,20 +881,24 @@ Json_value encode_session_chat_open_request(const Session_chat_open_request& req
     auto result = encode_target_impl(request.target);
     result.set("subscription_id", Json_value(request.subscription_id));
     result.set("conversation_id", Json_value(request.conversation_id));
+    if (request.activity) {
+        result.set("activity", Json_value(true));
+    }
     return result;
 }
 std::optional<Session_chat_open_request> decode_session_chat_open_request(
     const Json_value& payload, Contract_failure* failure)
 {
     if (!object_members(payload,
-        {"session", "correlation", "binding", "subscription_id", "conversation_id"}, failure))
+        {"session", "correlation", "binding", "subscription_id", "conversation_id", "activity"}, failure))
     {
         return std::nullopt;
     }
     auto target = decode_target_impl(payload, failure);
     Session_chat_open_request result;
     if (!target || !nonce_member(payload, "subscription_id", result.subscription_id, failure) ||
-        !identity_member(payload, "conversation_id", result.conversation_id, failure))
+        !identity_member(payload, "conversation_id", result.conversation_id, failure) ||
+        (payload.find("activity") && !boolean_member(payload, "activity", result.activity, failure)))
     {
         return std::nullopt;
     }
@@ -985,6 +989,9 @@ Json_value encode_session_chat_batch(const Session_chat_batch& batch)
     result.set("history_coverage", Json_value(session_chat_history_coverage_name(batch.history_coverage)));
     result.set("features", encode_features(batch.features));
     encode_readiness(result, "input_available", "input_reason", batch.input_available, batch.input_reason);
+    if (batch.working) {
+        result.set("working", Json_value(*batch.working));
+    }
     return result;
 }
 std::optional<Session_chat_batch> decode_session_chat_batch(
@@ -992,14 +999,15 @@ std::optional<Session_chat_batch> decode_session_chat_batch(
 {
     Session_chat_batch result;
     if (!object_members(payload, {"cursor", "changes", "more", "history_complete", "history_coverage",
-            "features", "input_available", "input_reason"}, failure) ||
+            "features", "input_available", "input_reason", "working"}, failure) ||
         !text_member(payload, "cursor", k_max_session_chat_cursor_bytes, true, result.cursor, failure) ||
         !boolean_member(payload, "more", result.more, failure) ||
         !boolean_member(payload, "history_complete", result.history_complete, failure) ||
         !enum_member(payload, "history_coverage", k_history_coverages, result.history_coverage, failure) ||
         !read_features(payload, result.features, failure) ||
         !readiness(payload, "input_available", "input_reason",
-            result.input_available, result.input_reason, failure))
+            result.input_available, result.input_reason, failure) ||
+        (payload.find("working") && !boolean_member(payload, "working", result.working.emplace(), failure)))
     {
         return std::nullopt;
     }

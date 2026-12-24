@@ -54,6 +54,8 @@ public:
         Contract_failure* out_failure = nullptr);
     void set_features(std::vector<Session_chat_feature> features);
     void set_input_available(bool available, std::string reason = {});
+    /// For a stream whose open request asked for the program's activity.
+    void set_working(bool working);
     void set_history_state(bool complete, Session_chat_history_coverage coverage);
 
     /// Reset retires all request, widget and resource authority. Register the new

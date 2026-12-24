@@ -318,6 +318,9 @@ struct Session_chat_channel::Impl
         resource_bytes = 0;
         input_available = false;
         input_reason = "native_input_unavailable";
+        if (working) {
+            working = false;
+        }
         history_complete = false;
         ++authority_generation;
         ++readiness_revision;
@@ -396,6 +399,7 @@ struct Session_chat_channel::Impl
     bool source_changed = false;
     bool input_available = false;
     std::string input_reason = "native_input_unavailable";
+    std::optional<bool> working;
     bool history_complete = false;
     Session_chat_history_coverage history_coverage = Session_chat_history_coverage::COMPLETE;
     std::vector<Session_chat_feature> features;
@@ -591,6 +595,15 @@ void Session_chat_channel::set_input_available(bool available, std::string reaso
     if (!m_impl->closed && (m_impl->input_available != available || m_impl->input_reason != reason)) {
         m_impl->input_available = available;
         m_impl->input_reason = std::move(reason);
+        ++m_impl->readiness_revision;
+        m_impl->changed.notify_all();
+    }
+}
+void Session_chat_channel::set_working(bool working)
+{
+    const std::lock_guard lock(m_impl->mutex);
+    if (!m_impl->closed && m_impl->working != working) {
+        m_impl->working = working;
         ++m_impl->readiness_revision;
         m_impl->changed.notify_all();
     }
@@ -816,6 +829,7 @@ std::optional<Session_chat_batch> Session_chat_channel::observe(Invocation_conte
         batch.cursor = state.cursor;
         batch.input_available = state.input_available;
         batch.input_reason = state.input_reason;
+        batch.working = state.working;
         batch.features = state.features;
         batch.history_complete = state.history_complete;
         batch.history_coverage = state.history_coverage;

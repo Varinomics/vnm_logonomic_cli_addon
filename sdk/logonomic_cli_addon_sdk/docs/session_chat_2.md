@@ -136,8 +136,13 @@ beginning of a turn with the same reason. The host may then keep messages of the
 person and submit them, each under an ID of its own, once input is available
 again. With another reason the host cannot know when that will be. When an
 answer fails, its `failed` record is there before input is available again, so
-that the host knows of it before it submits the next message. A provider that
-takes a message into the running answer leaves input available.
+that the host knows of it before it submits the next message.
+
+The provider reports `native_turn_busy` before it confirms the message that
+began the turn. A host can then show without a gap that the program works, and
+gives it no second message in between. A provider that takes a message into the
+running answer leaves input available; with
+[session-chat-activity@1](session_chat_activity_1.md) it says that it works.
 
 ## Resources and widget actions
 
