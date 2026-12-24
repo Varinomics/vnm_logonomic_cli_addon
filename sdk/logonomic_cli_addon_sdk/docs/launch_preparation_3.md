@@ -91,8 +91,9 @@ original launcher unchanged and uses the product's deterministic unavailable
 preparation path.
 
 A `prepare` request may also carry the `initial_prompt` member of
-[interactive-initial-prompt@1](interactive_initial_prompt_1.md); without it,
-this request and result grammar is unchanged.
+[interactive-initial-prompt@1](interactive_initial_prompt_1.md) and the
+`tool_confinement` member of [tool-confinement@1](tool_confinement_1.md);
+without them, this request and result grammar is unchanged.
 
 ## Invocation disposition and optional replacement
 

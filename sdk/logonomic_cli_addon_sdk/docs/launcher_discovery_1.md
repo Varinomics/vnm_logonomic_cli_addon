@@ -58,7 +58,9 @@ Request:
 `default_home_fallback` is valid UTF-8, contains no NUL and is at most 4096
 bytes. `platform` follows the package platform-ID grammar. The ambient object
 is bounded to the eight baseline names plus 32 declared names and applies the
-same name, value and Windows case-folding rules as the ambient view above.
+same name, value and Windows case-folding rules as the ambient view above. A
+host that starts programs only confined adds one member, see "Finding a
+program" in `tool_confinement_1.md`.
 
 Success payload:
 

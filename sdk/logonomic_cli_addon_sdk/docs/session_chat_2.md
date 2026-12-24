@@ -318,6 +318,11 @@ Predecessors are indexed once per update. Unmoved records with only an added
 text suffix use `append_text` up to 16 KiB of UTF-8; other changes retain an
 ordered upsert and advance the record revision.
 
+`native_error_sentence(texts)` picks what a person reads of an error, as
+`tool-confinement@1` asks for: the sentence of the first text that has one. It
+reads the usual JSON bodies of providers and leaves out dumps of data and what
+an address has besides its host and path.
+
 The server bounds frames and queued writes to 16 MiB, projected state to 8 MiB,
 concurrent sockets to 256, live views to 128, retained stream identities to
 4,096, operations to 1,024 per view and pending operations to 32 per view.

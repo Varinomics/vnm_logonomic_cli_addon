@@ -85,13 +85,16 @@ struct Discover_request
     Json_value  ambient_environment = Json_value::object();
     std::string default_home_fallback;
     std::string platform_id;
+    bool        confined = false;   // the host starts a program only with tool-confinement@1
 };
 
-/// The `discover` payload the host sends.
+/// The `discover` payload the host sends. `confined` adds the member of
+/// tool-confinement@1, whose pair must be live.
 Json_value encode_discover_request(
     const Json_value& ambient_environment,
     std::string_view  default_home_fallback,
-    std::string_view  platform_id);
+    std::string_view  platform_id,
+    bool              confined = false);
 
 /// Adapter side: strict decode of the `discover` payload. Reasons:
 /// `frame_violation`, `unexpected_member`.

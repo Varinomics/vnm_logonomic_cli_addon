@@ -43,6 +43,7 @@ sign-in state. See [account refresh](account_refresh_1.md) and quota
 with optional [cost](quota_cost_1.md) and [failure details](quota_failure_1.md).
 
 **Start, resume or export a conversation.** See [interactive initial prompts](interactive_initial_prompt_1.md),
+[confinement to an application's tools](tool_confinement_1.md),
 [resume preparation](interactive_resume_2.md), [availability inspection](interactive_resume_3.md),
 [content inspection](interactive_resume_4.md), [resume directories](resume_directory_2.md)
 and [startup observation](startup_observer_1.md). Conversation export covers

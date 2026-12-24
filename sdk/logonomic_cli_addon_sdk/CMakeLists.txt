@@ -95,6 +95,7 @@ set(_logonomic_cli_addon_sdk_sources
     src/session_chat_channel.cpp
     src/session_chat_native_bridge.cpp
     src/terminal_identity.cpp
+    src/tool_confinement.cpp
     src/startup_observer.cpp
     src/session_observation.cpp
     src/managed_configuration.cpp
@@ -308,6 +309,7 @@ if(LOGONOMIC_CLI_ADDON_SDK_BUILD_TESTS)
         tests/terminal_codex_invocation_tests.cpp
         tests/session_wake_tests.cpp
         tests/terminal_identity_tests.cpp
+        tests/tool_confinement_tests.cpp
         tests/accounts_tests.cpp
         tests/account_pet_tests.cpp
         tests/startup_observer_tests.cpp

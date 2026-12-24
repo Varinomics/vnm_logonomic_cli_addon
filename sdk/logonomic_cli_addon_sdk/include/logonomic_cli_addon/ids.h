@@ -216,6 +216,15 @@ inline constexpr const char* k_initial_prompt_unavailable        = "initial_prom
 inline constexpr const char* k_initial_prompt_unacknowledged     = "initial_prompt_unacknowledged";
 inline constexpr const char* k_initial_prompt_mismatch           = "initial_prompt_mismatch";
 
+// tool-confinement@1.
+inline constexpr const char* k_tool_confinement_unavailable        = "tool_confinement_unavailable";
+// The program is of a version that lacks something its confinement needs.
+inline constexpr const char* k_tool_confinement_capability_missing = "tool_confinement_capability_missing";
+inline constexpr const char* k_tool_confinement_launcher_refused   = "tool_confinement_launcher_refused";
+inline constexpr const char* k_tool_confinement_unacknowledged     = "tool_confinement_unacknowledged";
+inline constexpr const char* k_tool_confinement_violated           = "tool_confinement_violated";
+inline constexpr const char* k_sign_in_required                    = "sign_in_required";
+
 // managed-assets@1.
 inline constexpr const char* k_asset_reference_invalid           = "asset_reference_invalid";
 inline constexpr const char* k_asset_too_large                   = "asset_too_large";

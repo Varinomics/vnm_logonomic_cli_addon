@@ -9,7 +9,7 @@ import { connect_native, native_call, nonce } from "./support/native_chat_client
 
 // Protocol fixture only. Provider stock runtimes remain a separate oracle.
 const module_url = pathToFileURL(resolve(process.argv[2])).href;
-const { Native_chat_projection, start_native_chat_endpoint } = await import(module_url);
+const { Native_chat_projection, native_error_sentence, start_native_chat_endpoint } = await import(module_url);
 const directory = await mkdtemp(join(tmpdir(), "native-chat-endpoint-"));
 const registration_file = join(directory, "native.json");
 const stream_id = nonce();
@@ -96,8 +96,24 @@ function ordered_record_updates()
     assert.equal(failed[0].unavailable, "native_chat_record_identity_conflict");
     assert.equal(duplicate.closed, true, "duplicate record identities still retire the stream");
 }
+function sentences_of_errors()
+{
+    const body = value => native_error_sentence([JSON.stringify(value), "Bad Request"]);
+    assert.equal(body({ error: { message: "The model `small` does not exist.", code: "model_not_found" } }),
+        "The model `small` does not exist.");
+    assert.equal(body({ code: "invalid-argument", error: "Incorrect API key provided." }), "Incorrect API key provided.");
+    assert.equal(body([{ error: { code: 429, message: "You exceeded your quota.\n* Limit: 0" } }]), "You exceeded your quota.");
+    assert.equal(body({ detail: "Not found" }), "Not found");
+    assert.equal(body({ request: { messages: ["A private question"] } }), "Bad Request");
+    assert.equal(native_error_sentence(["<html><body>nginx</body></html>", undefined, "Bad Gateway"]), "Bad Gateway");
+    assert.equal(native_error_sentence(['Upstream error: {"messages":["A private question"]}']), "Upstream error");
+    assert.equal(native_error_sentence(["See https://user:secret@models.example/list?key=secret for the models."]),
+        "See https://models.example/list for the models.");
+    assert.equal(native_error_sentence([undefined, "", "{}"]), undefined);
+}
 try {
     ordered_record_updates();
+    sentences_of_errors();
     endpoint = await start_native_chat_endpoint({ registration_file,
         list() { return { available: true, candidates: [{ id: "selected", title: "Native" }], cursor: "", more: false }; },
         open(payload, _authority, emit) {

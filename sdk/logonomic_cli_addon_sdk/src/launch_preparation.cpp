@@ -306,6 +306,9 @@ Json_value encode_prepare_request(const Prepare_request& request, std::uint16_t 
     if (request.terminal_identity) {
         payload.set(k_terminal_identity_member, encode_terminal_identity_offer(*request.terminal_identity));
     }
+    if (request.tool_confinement) {
+        payload.set(k_tool_confinement_member, encode_tool_confinement_request(*request.tool_confinement));
+    }
     return payload;
 }
 
@@ -325,6 +328,7 @@ std::optional<Prepare_request> decode_prepare_request(
     members.erase(k_session_wake_member);
     members.erase(k_session_chat_member);
     members.erase(k_terminal_identity_member);
+    members.erase(k_tool_confinement_member);
     members.erase("launch_environment");
     members.erase("launcher_argv");
     members.erase(k_initial_prompt_member);
@@ -447,6 +451,12 @@ std::optional<Prepare_request> decode_prepare_request(
         request.terminal_identity = decode_terminal_identity_offer(*identity, out_failure);
         if (!request.terminal_identity) return std::nullopt;
     }
+    if (const auto* confinement = payload.find(k_tool_confinement_member)) {
+        // A record this package cannot read is a request it cannot honour, so
+        // it is never taken for a launch without confinement.
+        request.tool_confinement = decode_tool_confinement_request(*confinement, out_failure);
+        if (!request.tool_confinement) return std::nullopt;
+    }
     return request;
 }
 
@@ -469,7 +479,8 @@ std::optional<Launch_patch> decode_fields(const Json_value& payload, Contract_fa
     const std::optional<std::string> unexpected =
         strict::unexpected_member(payload, {
             "environment", "working_directory", k_profile_storage_member, k_account_context_member,
-            k_codex_invocation_member, k_session_wake_member, k_session_chat_member, k_terminal_identity_member});
+            k_codex_invocation_member, k_session_wake_member, k_session_chat_member, k_terminal_identity_member,
+            k_tool_confinement_member});
     if (unexpected.has_value()) {
         return patch_defect(out_failure, "unexpected member " + *unexpected);
     }
@@ -546,6 +557,10 @@ std::optional<Launch_patch> decode_fields(const Json_value& payload, Contract_fa
         patch.terminal_identity = decode_terminal_identity_preparation(*identity, out_failure);
         if (!patch.terminal_identity) return std::nullopt;
     }
+    if (const auto* confinement = payload.find(k_tool_confinement_member)) {
+        patch.tool_confinement = decode_tool_confinement_acknowledgment(*confinement, out_failure);
+        if (!patch.tool_confinement) return std::nullopt;
+    }
     return patch;
 }
 
@@ -583,6 +598,9 @@ Json_value encode_fields(const Launch_patch& patch)
     }
     if (patch.terminal_identity) {
         payload.set(k_terminal_identity_member, encode_terminal_identity_preparation(*patch.terminal_identity));
+    }
+    if (patch.tool_confinement) {
+        payload.set(k_tool_confinement_member, encode_tool_confinement_acknowledgment(*patch.tool_confinement));
     }
     return payload;
 }
@@ -697,6 +715,31 @@ bool validate_initial_prompt_acknowledgment(
             "an acknowledged initial prompt needs a prepared launch with a replacement argv");
     }
     return true;
+}
+
+bool validate_tool_confinement_acknowledgment(
+    const std::optional<Tool_confinement_request>& request,
+    const Launch_patch&                            patch,
+    Contract_failure*                              out_failure)
+{
+    if (!request) {
+        return !patch.tool_confinement || report(out_failure, reason::k_launch_patch_invalid,
+            "a confinement result answers a request without one");
+    }
+    if (!patch.tool_confinement) {
+        return report(out_failure, reason::k_tool_confinement_unacknowledged,
+            "the launch patch does not say whether the program is confined");
+    }
+    if (!patch.tool_confinement->enforced) {
+        return report(out_failure, patch.tool_confinement->reason.c_str(),
+            "the package cannot confine this program");
+    }
+    if (patch.tool_confinement->tool_names.size() != request->server.tools.size()) {
+        return report(out_failure, reason::k_launch_patch_invalid,
+            "the confinement result does not name every requested tool");
+    }
+    return (patch.disposition && patch.disposition->prepared) || report(out_failure, reason::k_launch_patch_invalid,
+        "a confined program needs a prepared launch");
 }
 
 bool validate_codex_invocation_acknowledgment(

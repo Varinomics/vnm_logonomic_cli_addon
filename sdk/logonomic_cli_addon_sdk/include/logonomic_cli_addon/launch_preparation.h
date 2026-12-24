@@ -8,6 +8,7 @@
 #include "logonomic_cli_addon/session_wake.h"
 #include "logonomic_cli_addon/session_chat.h"
 #include "logonomic_cli_addon/terminal_identity.h"
+#include "logonomic_cli_addon/tool_confinement.h"
 
 #include <cstddef>
 #include <optional>
@@ -98,6 +99,7 @@ struct Prepare_request
     std::optional<Session_wake_offer> session_wake = std::nullopt;
     std::optional<Session_chat_offer> session_chat = std::nullopt;
     std::optional<Terminal_identity_offer> terminal_identity = std::nullopt;
+    std::optional<Tool_confinement_request> tool_confinement = std::nullopt;
 };
 
 /// Throws std::invalid_argument for an unsupported contract version.
@@ -138,6 +140,7 @@ struct Launch_patch
     std::optional<Session_wake_preparation> session_wake = std::nullopt;
     std::optional<Session_chat_preparation> session_chat = std::nullopt;
     std::optional<Terminal_identity_preparation> terminal_identity = std::nullopt;
+    std::optional<Tool_confinement_acknowledgment> tool_confinement = std::nullopt;
 };
 
 /// One `{{asset:<path>}}` or `{{asset_json:<path>}}` token of a value;
@@ -170,6 +173,14 @@ bool validate_initial_prompt_acknowledgment(
     const std::optional<Initial_prompt_request>& request,
     const Launch_patch&                          patch,
     Contract_failure*                            out_failure);
+
+/// Host side, for a decoded patch answering a request that asked for
+/// confinement: anything but an enforced, prepared launch fails, with the
+/// package's own reason when it refused. A program is not started without it.
+bool validate_tool_confinement_acknowledgment(
+    const std::optional<Tool_confinement_request>& request,
+    const Launch_patch&                            patch,
+    Contract_failure*                              out_failure);
 
 /// The offered capability must be acknowledged by a prepared invocation.
 /// `actual_argv` is the final command, including a resume bridge when present;

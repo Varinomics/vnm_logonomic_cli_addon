@@ -103,6 +103,7 @@ bool test_simulator_windows_native_limits();
 bool test_launcher_capability_contracts();
 bool test_launcher_approval_contracts();
 bool test_interactive_initial_prompt_contracts();
+bool test_tool_confinement_contracts();
 bool test_terminal_codex_invocation_contracts();
 bool test_session_wake_contracts();
 bool test_terminal_identity_contracts();

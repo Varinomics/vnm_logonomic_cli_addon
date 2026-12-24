@@ -336,6 +336,34 @@ export async function start_native_chat_endpoint({ registration_file, list, open
     }
 }
 
+/** What a person needs to know of an error: the sentence in the first of these
+ * texts that has one. A text can be the body of a provider's answer, which has the
+ * sentence at one of a few places in its JSON, and can hold a dump of data or an
+ * address with the key. */
+export function native_error_sentence(texts)
+{
+    for (const text of texts) {
+        let answer;
+        try {
+            answer = [JSON.parse(text)].flat()[0];
+        }
+        catch {
+            answer = text;
+        }
+        for (const value of [answer?.error?.message, answer?.error, answer?.message, answer?.detail, answer]) {
+            if (typeof value !== "string") {
+                continue;
+            }
+            const sentence = value.split(/\{\s*["']|<[!/a-z]/i)[0].trim().split("\n")[0]
+                .replace(/(https?:\/\/)(?:[^\s/@]*@)?([^\s?#"'<>]*)[^\s"'<>]*/g, "$1$2")
+                .replace(/[\s:([-]+$/, "");
+            if (sentence) {
+                return sentence;
+            }
+        }
+    }
+}
+
 /** Diff admitted ordered records without taking ownership of native requests,
  * resource lifetimes or stream state. Text-only growth uses bounded deltas. */
 export function native_chat_record_changes(records, previous_records, previous_order)

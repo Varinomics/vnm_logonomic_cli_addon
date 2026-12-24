@@ -236,6 +236,9 @@ bool test_identifier_grammars()
              addon::reason::k_dependency_capability_unavailable, addon::reason::k_provider_id_collision,
              addon::reason::k_invalid_helper_environment, addon::reason::k_initial_prompt_unavailable,
              addon::reason::k_initial_prompt_unacknowledged, addon::reason::k_initial_prompt_mismatch,
+             addon::reason::k_tool_confinement_unavailable, addon::reason::k_tool_confinement_launcher_refused,
+             addon::reason::k_tool_confinement_unacknowledged, addon::reason::k_tool_confinement_violated,
+             addon::reason::k_tool_confinement_capability_missing, addon::reason::k_sign_in_required,
          })
     {
         ok &= check(addon::is_valid_reason_code(code), id, std::string("reason code in grammar: ") + code);

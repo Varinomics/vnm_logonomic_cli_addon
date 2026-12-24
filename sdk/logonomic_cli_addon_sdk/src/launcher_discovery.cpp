@@ -1,6 +1,7 @@
 #include "logonomic_cli_addon/launcher_discovery.h"
 #include "logonomic_cli_addon/limits.h"
 #include "logonomic_cli_addon/presentation_record.h"
+#include "logonomic_cli_addon/tool_confinement.h"
 #include "strict_json.h"
 
 #include <algorithm>
@@ -300,12 +301,18 @@ Json_value ambient_view(
 Json_value encode_discover_request(
     const Json_value& ambient_environment,
     std::string_view  default_home_fallback,
-    std::string_view  platform_id)
+    std::string_view  platform_id,
+    bool              confined)
 {
     Json_value payload = Json_value::object();
     payload.set("ambient_environment",   ambient_environment);
     payload.set("default_home_fallback", Json_value(default_home_fallback));
     payload.set("platform",              Json_value(platform_id));
+    if (confined) {
+        Json_value confinement = Json_value::object();
+        confinement.set("version", Json_value(k_tool_confinement_version));
+        payload.set(k_tool_confinement_member, std::move(confinement));
+    }
     return payload;
 }
 
@@ -315,13 +322,22 @@ std::optional<Discover_request> decode_discover_request(const Json_value& payloa
         report(out_failure, reason::k_frame_violation, "discover payload is not an object");
         return std::nullopt;
     }
-    const std::optional<std::string> unexpected =
-        strict::unexpected_member(payload, {"ambient_environment", "default_home_fallback", "platform"});
+    const std::optional<std::string> unexpected = strict::unexpected_member(
+        payload, {"ambient_environment", "default_home_fallback", "platform", k_tool_confinement_member});
     if (unexpected.has_value()) {
         report(out_failure, reason::k_unexpected_member, "discover." + *unexpected);
         return std::nullopt;
     }
     Discover_request request;
+    if (const auto* confinement = payload.find(k_tool_confinement_member)) {
+        if (!confinement->is_object() || strict::unexpected_member(*confinement, {"version"}) ||
+            !strict::integer_member(*confinement, "version", k_tool_confinement_version, k_tool_confinement_version))
+        {
+            report(out_failure, reason::k_frame_violation, "tool_confinement is not a version 1 record");
+            return std::nullopt;
+        }
+        request.confined = true;
+    }
     const Json_value* ambient = strict::member_of_type(payload, "ambient_environment", Json_type::OBJECT);
     if (ambient == nullptr) {
         report(out_failure, reason::k_frame_violation, "ambient_environment is missing or not an object");

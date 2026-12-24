@@ -153,6 +153,7 @@ int main(int argc, char** argv)
         {"launcher_capability_contracts",           sdk_tests::test_launcher_capability_contracts},
         {"launcher_approval_contracts",             sdk_tests::test_launcher_approval_contracts},
         {"interactive_initial_prompt_contracts",    sdk_tests::test_interactive_initial_prompt_contracts},
+        {"tool_confinement_contracts",              sdk_tests::test_tool_confinement_contracts},
         {"terminal_codex_invocation_contracts",     sdk_tests::test_terminal_codex_invocation_contracts},
         {"session_wake_contracts",                  sdk_tests::test_session_wake_contracts},
         {"terminal_identity_contracts",             sdk_tests::test_terminal_identity_contracts},
