@@ -558,6 +558,12 @@ which is valid before and after its `project()`.
   package made it; refusing a package that registered nothing, or two packages
   with one ID, belongs to the embedding build.
 
+**The maintained packages.** `logonomic_cli_addon_add_development_packages()` in
+`cmake/development_packages.cmake` is that side for a build that takes its
+packages from the bundle's development package list. It finds the list and the
+repositories, adds each one with the switch, refuses the two cases above, and
+returns the IDs, the directories and the targets for the build to stage.
+
 **An embeddable package project** guards everything that belongs only to a
 top-level build with `if(NOT LOGONOMIC_CLI_ADDON_EMBEDDED)`:
 
