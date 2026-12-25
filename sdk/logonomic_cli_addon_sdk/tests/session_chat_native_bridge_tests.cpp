@@ -615,6 +615,31 @@ void the_outcome_of_an_answer_comes_before_its_end()
     }
 }
 
+void a_history_is_whole_only_with_everything_in_it()
+{
+    Harness h;
+    h.open();
+    h.ready();
+    auto message = snapshot().records.front();
+    for (unsigned turn = 0; turn != 32; ++turn) {
+        h.emit(Json::array(), Json::array(), true, false);
+        h.until([&] { return !h.projection.state.history_complete && h.projection.records.empty(); });
+        message.id = "message-" + std::to_string(turn);
+        auto changes = Json::array();
+        changes.push_back(upsert(wire_block(message, "text"), {}));
+        Call observing(h.bridge, "observe",
+            addon::encode_session_chat_observe_request({stream_id, h.projection.cursor, 3}));
+        h.emit(changes);
+        const auto batch = addon::decode_session_chat_batch(succeeded(observing.finish()), nullptr);
+        require(batch.has_value(), "utility emitted an invalid public v2 page");
+        h.projection.apply(*batch);
+        const auto& records = h.projection.records;
+        require(!h.projection.state.history_complete || (!records.empty() && records.back().id == message.id),
+            "the history was whole before its message was told");
+        while (!h.projection.state.history_complete) succeeded(h.observe());
+    }
+}
+
 void withdrawal_reset_and_outstanding_read()
 {
     Harness h;
@@ -1193,6 +1218,7 @@ int main()
         captured_selection_and_endpoint();
         ordered_full_v2_and_bounded_resources();
         the_outcome_of_an_answer_comes_before_its_end();
+        a_history_is_whole_only_with_everything_in_it();
         withdrawal_reset_and_outstanding_read();
         ordered_request_withdrawal_in_one_frame();
         strict_native_watch_failure();

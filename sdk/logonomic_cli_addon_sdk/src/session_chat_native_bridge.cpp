@@ -147,7 +147,7 @@ bool ready(Socket_id socket, bool write, Clock::time_point deadline,
         fd_set failed = selected;
         timeval timeout{0, 100000};
         const auto result = select(static_cast<int>(socket + 1), write ? nullptr : &selected,
-            write ? &selected : nullptr, nullptr, &timeout);
+            write ? &selected : nullptr, write ? &failed : nullptr, &timeout);
         if (result > 0) return true;
         if (result < 0) return false;
     }
@@ -523,17 +523,8 @@ struct Stream : std::enable_shared_from_this<Stream>
             decoded = decode_session_chat_batch(payload, nullptr);
             if (!decoded) return false;
             channel->set_features(decoded->features);
-            channel->set_history_state(decoded->history_complete, decoded->history_coverage);
         }
         if (!channel->replace_records(records)) return false;
-        if (decoded) {
-            // An observer can wake in between. It never learns that input is
-            // available before what the same event says of the last answer.
-            channel->set_input_available(decoded->input_available, decoded->input_reason);
-            result.features = decoded->features;
-            result.input_available = decoded->input_available;
-            result.input_reason = decoded->input_reason;
-        }
         const auto publish_requests = [&] {
             std::vector<Session_chat_pending_request> pending;
             for (const auto& [id, request] : requests) pending.push_back(request);
@@ -549,6 +540,16 @@ struct Stream : std::enable_shared_from_this<Stream>
             if (!publish_requests()) return false;
         }
         if (request_changes.empty() && !publish_requests()) return false;
+        if (decoded) {
+            // An observer can wake in between. It learns that input is available
+            // and that this was the whole history only after what the same event
+            // says of the last answer and of the conversation.
+            channel->set_input_available(decoded->input_available, decoded->input_reason);
+            channel->set_history_state(decoded->history_complete, decoded->history_coverage);
+            result.features = decoded->features;
+            result.input_available = decoded->input_available;
+            result.input_reason = decoded->input_reason;
+        }
         sequence = static_cast<std::uint64_t>(next_sequence->as_integer());
         return true;
     }
