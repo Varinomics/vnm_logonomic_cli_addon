@@ -615,6 +615,45 @@ void the_outcome_of_an_answer_comes_before_its_end()
     }
 }
 
+// The refusal of a sign-in can take the place of a failure in one frame, and a
+// finished step can come with the word that the program goes on. The step that is
+// last then must not look like the end of an answer.
+void a_refusal_comes_before_the_rows_that_come_with_it()
+{
+    Harness h;
+    h.open();
+    const auto native = snapshot();
+    auto step         = native.records.front();
+    auto failure      = step;
+    auto request      = native.requests.at("approval");
+    step.id           = "step";
+    step.state        = addon::Session_chat_record_state::COMPLETED;
+    failure.id        = "failure";
+    failure.state     = addon::Session_chat_record_state::FAILED;
+    for (unsigned turn = 0; turn != 4; ++turn) {
+        auto shown = Json::array();
+        shown.push_back(upsert(wire_block(step, "text")));
+        shown.push_back(upsert(wire_block(failure, "text"), step.id));
+        h.emit(shown, Json::array(), true);
+        h.until([&] { return h.projection.records.size() == 2 && h.projection.state.history_complete; });
+        require(h.projection.state.input_available, "input must be available after a failure");
+
+        // Each request is published on its own. An observer that wakes at the
+        // rows is therefore back before the end of the frame.
+        auto refused = Json::array();
+        refused.push_back(json(R"({"kind":"remove","id":"failure"})"));
+        for (unsigned count = 0; count != 256; ++count) {
+            ++request.revision;
+            auto change = json(R"({"kind":"request_upsert"})");
+            change.set("request", addon::encode_session_chat_pending_request(request));
+            refused.push_back(std::move(change));
+        }
+        h.emit(refused, Json::array(), false, true, true);
+        h.until([&] { return h.projection.records.size() == 1; });
+        require(!h.projection.state.input_available, "the failure went before the refusal was told");
+    }
+}
+
 void a_history_is_whole_only_with_everything_in_it()
 {
     Harness h;
@@ -1218,6 +1257,7 @@ int main()
         captured_selection_and_endpoint();
         ordered_full_v2_and_bounded_resources();
         the_outcome_of_an_answer_comes_before_its_end();
+        a_refusal_comes_before_the_rows_that_come_with_it();
         a_history_is_whole_only_with_everything_in_it();
         withdrawal_reset_and_outstanding_read();
         ordered_request_withdrawal_in_one_frame();

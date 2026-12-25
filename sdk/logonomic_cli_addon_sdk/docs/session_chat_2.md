@@ -136,7 +136,9 @@ beginning of a turn with the same reason. The host may then keep messages of the
 person and submit them, each under an ID of its own, once input is available
 again. With another reason the host cannot know when that will be. When an
 answer fails, its `failed` record is there before input is available again, so
-that the host knows of it before it submits the next message.
+that the host knows of it before it submits the next message. That input is not
+available is there before the records that change with it, since a finished step
+alone looks like the end of an answer.
 
 The provider reports `native_turn_busy` before it confirms the message that
 began the turn. A host can then show without a gap that the program works, and

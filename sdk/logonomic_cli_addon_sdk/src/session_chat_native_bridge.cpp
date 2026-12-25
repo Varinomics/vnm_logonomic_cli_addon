@@ -523,6 +523,11 @@ struct Stream : std::enable_shared_from_this<Stream>
             decoded = decode_session_chat_batch(payload, nullptr);
             if (!decoded) return false;
             channel->set_features(decoded->features);
+            // An observer can wake between these steps. That input is not available
+            // it learns before the rest of the event. That it is, and that this was
+            // the whole history, it learns only after what the same event says of
+            // the last answer and of the conversation.
+            if (!decoded->input_available) channel->set_input_available(false, decoded->input_reason);
         }
         if (!channel->replace_records(records)) return false;
         const auto publish_requests = [&] {
@@ -541,10 +546,7 @@ struct Stream : std::enable_shared_from_this<Stream>
         }
         if (request_changes.empty() && !publish_requests()) return false;
         if (decoded) {
-            // An observer can wake in between. It learns that input is available
-            // and that this was the whole history only after what the same event
-            // says of the last answer and of the conversation.
-            channel->set_input_available(decoded->input_available, decoded->input_reason);
+            if (decoded->input_available) channel->set_input_available(true);
             channel->set_history_state(decoded->history_complete, decoded->history_coverage);
             result.features = decoded->features;
             result.input_available = decoded->input_available;
