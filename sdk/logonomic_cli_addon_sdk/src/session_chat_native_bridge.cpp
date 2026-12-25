@@ -143,6 +143,8 @@ bool ready(Socket_id socket, bool write, Clock::time_point deadline,
         fd_set selected;
         FD_ZERO(&selected);
         FD_SET(socket, &selected);
+        // Windows tells only here that a connection has been refused.
+        fd_set failed = selected;
         timeval timeout{0, 100000};
         const auto result = select(static_cast<int>(socket + 1), write ? nullptr : &selected,
             write ? &selected : nullptr, nullptr, &timeout);
