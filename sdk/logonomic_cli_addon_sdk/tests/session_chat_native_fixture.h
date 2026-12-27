@@ -40,7 +40,7 @@ inline void require(bool condition, const std::string& message)
 inline Json json(std::string_view text)
 {
     addon::Json_parse_limits limits;
-    limits.max_bytes = 16 * 1024 * 1024;
+    limits.max_bytes = 64 * 1024 * 1024;
     limits.max_string_bytes = limits.max_bytes;
     const auto value = addon::parse_json(text, limits, nullptr);
     require(value.has_value(), "invalid fixture JSON");
@@ -160,9 +160,11 @@ public:
     Json request() const
     {
         std::string bytes;
+        std::size_t searched = 0;
         const auto deadline = Clock::now() + 5s;
         for (;;) {
-            const auto newline = bytes.find('\n');
+            const auto newline = bytes.find('\n', searched);
+            searched = bytes.size();
             if (newline != std::string::npos) {
                 require(newline + 1 == bytes.size(), "one exchange must carry exactly one native request");
                 return json(std::string_view(bytes).substr(0, newline));
@@ -171,7 +173,7 @@ public:
             if (!ready(false, 100ms)) continue;
             char buffer[8192];
             const auto count = recv(m_socket, buffer, sizeof(buffer), 0);
-            require(count > 0 && bytes.size() + static_cast<std::size_t>(count) <= 16 * 1024 * 1024,
+            require(count > 0 && bytes.size() + static_cast<std::size_t>(count) <= 64 * 1024 * 1024,
                 "native fixture request closed or exceeded its finite bound");
             bytes.append(buffer, static_cast<std::size_t>(count));
         }

@@ -63,8 +63,8 @@ variables have a separate 10 KiB `NAME=VALUE` budget. The complete environment
 therefore remains within 26658 raw bytes before the private supervisor-request
 JSON is written. These are private composed-start bounds only: public
 capability process proposals, discovery and launch patches continue to use
-their explicit 4 MiB frame limits rather than acquiring a new aggregate
-environment restriction.
+the agreed frame size rather than acquiring a new aggregate environment
+restriction.
 
 ## Inherited descriptors and handles
 
@@ -139,8 +139,9 @@ read.
 
 Writes to the adapter's `stdin` are bounded and serialized: at most
 `k_max_stdin_queue_bytes` are queued for an adapter that does not read, after
-which the generation retires with `stdin_queue_overflow`. After retirement no
-further frame is written.
+which the generation retires with `stdin_queue_overflow`. A frame above
+`k_max_frame_bytes` counts as that size. After retirement no further frame is
+written.
 
 ## Deadlines
 

@@ -819,50 +819,52 @@ void fail_native_publication(Harness& h, const Snapshot& native, const std::stri
     throw std::runtime_error("invalid native publication did not retire public authority");
 }
 
-constexpr std::size_t k_observation_body_bytes = addon::k_max_session_chat_retained_bytes / 2 + 1024;
-
-void publish_coalesced_projection(Harness& h, bool earlier)
+void fail_native_observation(Harness& h)
 {
+    // The question alone is as large as a page, which has to name the stream
+    // and its features too. That shows only when a page is made.
+    addon::Session_chat_change change;
+    change.kind                       = addon::Session_chat_change_kind::REQUEST_UPSERT;
+    change.request.id                 = "question";
+    change.request.response_available = true;
+    const auto bytes = addon::serialize_json(addon::encode_session_chat_change(change)).size();
+    change.request.prompt.assign((addon::k_max_session_chat_batch_bytes - bytes) / 6, '\x01');
     auto changes = Json::array();
-    for (const std::string id : {"earlier", "later"}) {
+    changes.push_back(addon::encode_session_chat_change(change));
+    auto frame = Json::object();
+    frame.set("sequence", Json(++h.sequence));
+    frame.set("changes", std::move(changes));
+    h.watch.send(frame);
+    h.failure("session_chat_resync_required");
+}
+
+void a_long_conversation_arrives_whole()
+{
+    Harness h;
+    h.open();
+    std::vector<Record> native;
+    auto changes = Json::array();
+    for (unsigned row = 0; row != 20; ++row) {
         Record record;
-        record.id         = id;
-        record.message_id = id;
+        record.id         = "row-" + std::to_string(row);
+        record.message_id = record.id;
         record.role       = "assistant";
-        record.revision   = earlier ? 2 : 1;
-        if ((id == "earlier") == earlier) {
-            record.text.assign(k_observation_body_bytes, 'x');
-        }
-        auto block = wire_block(record, "text");
-        block.set("revision", Json(record.revision));
-        changes.push_back(upsert(std::move(block), id == "earlier" ? "" : "earlier"));
+        record.text.assign(1024 * 1024, static_cast<char>('a' + row));
+        changes.push_back(upsert(wire_block(record, "text"), native.empty() ? "" : native.back().id));
+        native.push_back(std::move(record));
     }
     auto frame = Json::object();
     frame.set("sequence", Json(++h.sequence));
     frame.set("changes", std::move(changes));
     frame.set("state", state());
     h.watch.send(frame);
-}
-
-void prepare_observation_failure(Harness& h)
-{
-    h.open();
-    publish_coalesced_projection(h, false);
-    h.until([
-            &h
-        ]()
-        {
-            return h.projection.records.size() == 2 &&
-                h.projection.records.back().text.size() == k_observation_body_bytes;
-        });
-}
-
-void fail_native_observation(Harness& h)
-{
-    // Both native snapshots fit. Growing the earlier block before the later
-    // shrink is exposed exceeds the public projection bound inside observe.
-    publish_coalesced_projection(h, true);
-    h.failure("session_chat_resync_required");
+    do {
+        succeeded(h.observe());
+    }
+    while (!h.projection.state.history_complete);
+    const auto same = [](const Record& a, const Record& b) { return a.id == b.id && a.text == b.text; };
+    require(std::equal(native.begin(), native.end(), h.projection.records.begin(), h.projection.records.end(), same),
+        "a long conversation lost something on its way");
 }
 
 void nonterminal_observation_failure_preserves_view()
@@ -899,12 +901,7 @@ void retirement_before_first_native_write()
     {
         Harness h;
         const auto native = snapshot();
-        if (retirement == "failed_observation") {
-            prepare_observation_failure(h);
-        }
-        else {
-            load(h, native);
-        }
+        load(h, native);
         const bool submitting = retirement == "close" || retirement == "failed_observation";
         const auto operation = submitting ? "submit" : retirement == "reset" ? "respond" : "app_action";
         const auto payload =
@@ -1032,6 +1029,21 @@ void native_results_and_ledger()
     }
 }
 
+void a_long_message_reaches_the_endpoint_whole()
+{
+    Harness h;
+    h.open();
+    h.ready();
+    auto input = submission();
+    input.inputs.front().text.assign(20 * 1024 * 1024, 'x');
+    const auto request = addon::encode_session_chat_submit_request(input);
+    Call submitting(h.bridge, "submit", request);
+    auto exchange = h.peer.accept();
+    require(member(exchange.request(), "payload") == request, "a long message was refused or changed on its way");
+    exchange.send(result_frame(receipt()));
+    require(succeeded(submitting.finish()) == receipt(), "a long message lost its receipt");
+}
+
 void response_claims_and_widget_results()
 {
     Harness h;
@@ -1108,6 +1120,22 @@ void response_claims_and_widget_results()
     require(decoded && decoded->available && decoded->bytes == bytes, "accepted action did not register its immutable output resource");
 }
 
+void an_interruption_reaches_the_endpoint()
+{
+    Harness h;
+    load(h, snapshot());
+    const auto payload = addon::encode_session_chat_interrupt_request({stream_id, std::string(32, '7')});
+    Call ending(h.bridge, "interrupt", payload);
+    auto exchange = h.peer.accept();
+    const auto request = exchange.request();
+    authority(request, "chat-interrupt");
+    require(member(request, "payload") == payload, "an interruption lost its stream or operation identity");
+    exchange.send(result_frame(receipt()));
+    require(succeeded(ending.finish()) == receipt() && call(h.bridge, "interrupt", payload) == receipt(),
+        "a repeated interruption keeps its receipt");
+    h.peer.require_no_exchange();
+}
+
 void accepted_receipt_survives_retirement()
 {
     for (const std::string retirement : {
@@ -1115,10 +1143,6 @@ void accepted_receipt_survives_retirement()
     {
         Harness h;
         const auto native = snapshot();
-        if (retirement == "failed_observation") {
-            prepare_observation_failure(h);
-        }
-        else
         if (retirement == "failed_records") {
             load(h, native);
         }
@@ -1262,10 +1286,13 @@ int main()
         withdrawal_reset_and_outstanding_read();
         ordered_request_withdrawal_in_one_frame();
         strict_native_watch_failure();
+        a_long_conversation_arrives_whole();
         nonterminal_observation_failure_preserves_view();
         retirement_before_first_native_write();
         native_results_and_ledger();
+        a_long_message_reaches_the_endpoint_whole();
         response_claims_and_widget_results();
+        an_interruption_reaches_the_endpoint();
         accepted_receipt_survives_retirement();
         invalid_result_resource_preserves_known_acceptance();
         transport_loss_and_cancellation();

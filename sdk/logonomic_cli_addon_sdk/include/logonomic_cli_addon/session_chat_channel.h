@@ -11,11 +11,10 @@
 
 namespace logonomic::cli_addon {
 
-inline constexpr std::size_t k_max_session_chat_retained_bytes = 8 * 1024 * 1024;
-inline constexpr std::size_t k_max_session_chat_retained_records = 16384;
-
 /// One immutable selected native conversation. Providers acquire native events;
-/// this channel owns bounded publication, resources and mutation replay.
+/// this channel owns publication in bounded pages, resources and mutation replay.
+/// A conversation is as long as its provider's: what the pages do not hold yet
+/// waits here.
 class Session_chat_channel
 {
 public:
@@ -25,6 +24,8 @@ public:
         Invocation_context&, const Session_chat_respond_request&)>;
     using App_action_handler = std::function<Session_chat_mutation_result(
         Invocation_context&, const Session_chat_app_action_request&)>;
+    using Interrupt_handler = std::function<Session_chat_mutation_result(
+        Invocation_context&, const Session_chat_interrupt_request&)>;
     using Resource_reader = std::function<std::optional<std::string>(
         Invocation_context&, std::uint64_t offset, std::uint32_t max_bytes)>;
     using Refresh_handler = std::function<void()>;
@@ -34,6 +35,7 @@ public:
         Submit_handler submit = {};
         Respond_handler respond = {};
         App_action_handler app_action = {};
+        Interrupt_handler interrupt = {};
     };
 
     explicit Session_chat_channel(std::string stream_id);
@@ -50,6 +52,11 @@ public:
 
     bool replace_records(std::vector<Session_chat_record> records,
         Contract_failure* out_failure = nullptr);
+
+    /// The same for a source that knows what has changed: upserts with their
+    /// complete text, appended text and removals, in their order.
+    bool change_records(std::vector<Session_chat_change> changes,
+        Contract_failure* out_failure = nullptr);
     bool replace_requests(std::vector<Session_chat_pending_request> requests,
         Contract_failure* out_failure = nullptr);
     void set_features(std::vector<Session_chat_feature> features);
@@ -62,8 +69,8 @@ public:
     /// immutable resources and publish the new records after this call.
     void reset();
 
-    /// The declared size is charged even for lazy readers. Reusing an ID in one
-    /// stream is rejected; providers give each immutable revision a fresh ID.
+    /// Reusing an ID in one stream is rejected; providers give each immutable
+    /// revision a fresh ID.
     bool add_resource(Session_chat_resource resource, std::string bytes,
         Contract_failure* out_failure = nullptr);
     bool add_resource(Session_chat_resource resource, Resource_reader reader,
@@ -88,6 +95,8 @@ public:
         const Session_chat_respond_request& request);
     Session_chat_mutation_result app_action(Invocation_context& context,
         const Session_chat_app_action_request& request);
+    Session_chat_mutation_result interrupt(Invocation_context& context,
+        const Session_chat_interrupt_request& request);
 
     /// Serialize a handler's first native write with every authority retirement,
     /// including observe-side failure. The write must be nonblocking and must not

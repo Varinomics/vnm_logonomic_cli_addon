@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -2094,7 +2095,7 @@ std::optional<Resume_prepare_request> decode_resume_prepare_request(
         }
     }
     if (!decode_launch_context(payload, request.context, out_failure, "prepare_resume") ||
-        !read_bounded_string(payload, "title_instruction", limits::k_max_title_instruction_bytes,
+        !read_bounded_string(payload, "title_instruction", std::numeric_limits<std::size_t>::max(),
             request.title_instruction, out_failure, "prepare_resume"))
     {
         return std::nullopt;

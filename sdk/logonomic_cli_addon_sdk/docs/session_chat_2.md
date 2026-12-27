@@ -83,8 +83,8 @@ A pending request has stable native `id`, `revision`, `kind`, optional associate
 message/block IDs, title, prompt, `data` or `data_resource`, and independent
 response availability. Native answers in the terminal resolve the same request
 and remove its rich-chat authority. Reintroducing a withdrawn or reset request
-ID requires a newer revision; the channel retains at most 1,024 request
-identities per stream to prevent stale authority from reviving. An approval does not inherit authority from
+ID requires a newer revision; the channel retains the request identities of the
+stream to prevent stale authority from reviving. An approval does not inherit authority from
 a transcript, and unrelated terminal attention does not block this selected
 conversation's composer.
 
@@ -114,7 +114,7 @@ interrupt operation. Answers are never converted to ordinary prompt text.
 `mime_type`. Paths originate from the host's native attachment selection. A
 widget or embedded page cannot turn an arbitrary path into an approved attachment.
 The provider maps supported inputs to native semantics without manufacturing a
-second provider session. With [session-chat-note@1](session_chat_note_1.md) the
+second provider session. With [session-chat-note@2](session_chat_note_2.md) the
 host can add a note of its own for the model.
 
 Features are `{id,available}` or `{id,available:false,reason}`. Absent IDs are
@@ -145,6 +145,8 @@ began the turn. A host can then show without a gap that the program works, and
 gives it no second message in between. A provider that takes a message into the
 running answer leaves input available; with
 [session-chat-activity@1](session_chat_activity_1.md) it says that it works.
+With [session-chat-interrupt@1](session_chat_interrupt_1.md) the host can end an
+answer.
 
 ## Resources and widget actions
 
@@ -156,11 +158,9 @@ with exact binary content encoded as standard padded `bytes_base64`. Empty
 nonfinal chunks, mismatched versions, oversize chunks and invalid extents fail.
 
 The shared channel registers immutable bytes or a bounded immutable reader.
-Declared sizes count toward the resource budget even for lazy readers. Resource
-IDs cannot be rebound, including after reset. Reset, invalidation and close
-revoke reads; an outstanding read that completes after revocation is unavailable.
-The stream permits at most 256 resource registrations over its lifetime and at
-most 64 MiB of live declared resource content.
+Resource IDs cannot be rebound, including after reset. Reset, invalidation and
+close revoke reads; an outstanding read that completes after revocation is
+unavailable. A resource has at most 64 MiB. A stream has any number of them.
 
 `app_action` carries stream and operation IDs, originating message, record,
 widget and tool-call IDs, the exact widget `resource_id` and `resource_version`,
@@ -173,7 +173,7 @@ results, not fabricated successful text messages.
 
 ## Mutation lifetime and bounded replay
 
-Submit, respond and app actions share one finite ledger of 1,024 operation IDs.
+All mutations of a stream share one finite ledger of 1,024 operation IDs.
 The digest covers operation kind and the complete canonical request, including
 stream and target identity. Reusing an ID with different content is rejected;
 an identical completed request replays its retained outcome. An identical
@@ -188,13 +188,18 @@ it automatically under a new ID. Closing a view prevents new mutations and
 cancels observation, but does not relabel an already admitted mutation or address
 its completion to a later selection.
 
-The channel retains at most 8 MiB of content and metadata, 16,384 content blocks
-and 128 pending requests. Inline text chunks and structured metadata are bounded
-to 16 KiB, text input to 48 KiB, and every encoded operation or page to 96 KiB.
-Each exposed intermediate projection obeys the bound, including during
-coalescing. A violated retention bound reports explicit resynchronization;
-content is not silently truncated to fit. Reopening requires a fresh stream and
-new native authority.
+A conversation has no bound: the channel retains the content blocks and pending
+requests that its provider holds, and a view receives them page by page. Inline
+text chunks and structured metadata are bounded to 16 KiB, and every encoded
+page to 96 KiB. A submitted message, an answer to a request and the arguments of
+an app action have no bound of their own: the frame that carries them bounds
+them, as the [core protocol](core_protocol.md) describes. An adapter built with
+an SDK that bounded them to 48 KiB refuses a longer one before its provider sees
+it.
+
+A change that contradicts the content before it, or that no page can carry,
+reports explicit resynchronization; content is not silently truncated to fit.
+Reopening requires a fresh stream and new native authority.
 
 ## Private native bridge utility
 
@@ -216,11 +221,12 @@ registration file or terminal selection cannot retarget an existing subscription
 An identical open is idempotent; another target or conversation under the same
 subscription is a conflict. Closed subscription identities cannot be reused.
 
-The private transport is newline-delimited UTF-8 JSON, bounded to 16 MiB per
-frame. Each request carries `version:2`, the captured token/instance/session/
-transition fields, `operation` and an object `payload`. This private version is
-distinct from registration-file version 1 and does not change the core add-on
-protocol. Operation names map as follows:
+The private transport is newline-delimited UTF-8 JSON. A request, a reply and an
+event are as long as what they carry. Each request carries
+`version:2`, the captured token/instance/session/transition fields, `operation`
+and an object `payload`. This private version is distinct from registration-file
+version 1 and does not change the core add-on protocol. Operation names map as
+follows:
 
 | Private operation | Payload and result |
 | --- | --- |
@@ -236,8 +242,8 @@ then belongs to that view. Event frames start at `sequence:1` and increase by
 exactly one; each carries a `changes` array, with optional `reset`, `resources`
 and `state`. Resources use the existing immutable reference shape. Changes use
 the public v2 upsert/append/remove/request-upsert/request-remove shapes, except
-that native upserts may contain a complete text block. The utility bounds that
-native projection and lets `Session_chat_channel` produce the public 16 KiB text
+that native upserts may contain a complete text block. The utility hands the
+changes to `Session_chat_channel`, which produces the public 16 KiB text
 chunks and 96 KiB pages. Native reset is the frame's boolean flag, not an inline
 reset change.
 
@@ -329,23 +335,20 @@ stop operation.
 Providers that own distinct request revisions or resource generations can use
 `native_chat_record_changes(records,previous_records,previous_order)` directly.
 It returns copied `records` as a map, their `order`, and only the record upserts
-or text appends. The caller admits unique record identities, applies its existing
-bounds, and retains removal, request, resource and stream-state publication.
+or text appends. The caller admits unique record identities and retains removal,
+request, resource and stream-state publication.
 Predecessors are indexed once per update. Unmoved records with only an added
 text suffix use `append_text` up to 16 KiB of UTF-8; other changes retain an
 ordered upsert and advance the record revision.
 
 `native_error_sentence(texts)` picks what a person reads of an error, as
-`tool-confinement@1` asks for: the sentence of the first text that has one. It
+`tool-confinement@2` asks for: the sentence of the first text that has one. It
 reads the usual JSON bodies of providers and leaves out dumps of data and what
 an address has besides its host and path.
 
-The server bounds frames and queued writes to 16 MiB, projected state to 8 MiB,
-concurrent sockets to 256, live views to 128, retained stream identities to
-4,096, operations to 1,024 per view and pending operations to 32 per view.
-Projection bounds are 16,384 records, 128 pending requests, 256 lifetime
-resources and 64 MiB retained resource bytes. Overflow fails explicitly.
-The native provider must additionally bound its acquisition and event state.
+The server bounds concurrent sockets to 256, live views to 128, retained stream
+identities to 4,096, operations to 1,024 per view and pending operations to 32
+per view. A resource has at most 64 MiB. Overflow fails explicitly.
 
 Registration is an atomic private-file replacement with fresh random instance
 credentials. An inherited process marker prevents a descendant native CLI from

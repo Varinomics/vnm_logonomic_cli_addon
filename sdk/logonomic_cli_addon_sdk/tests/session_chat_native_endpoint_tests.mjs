@@ -15,6 +15,7 @@ const registration_file = join(directory, "native.json");
 const stream_id = nonce();
 let projection;
 let dispatches = 0;
+let received;
 let release;
 let confirm_dispatch;
 const dispatched = new Promise(resolve => { confirm_dispatch = resolve; });
@@ -87,6 +88,13 @@ function ordered_record_updates()
     view.reset();
     publish([c, a]);
     assert(presented.every(item => item.revision === 1), "reset starts a fresh record projection");
+    const conversation = Array.from({ length: 20000 }, (_, row) => ({ ...record, id: `row-${row}`, text: "A short sentence." }));
+    conversation[0].text = "x".repeat(12 * 1024 * 1024);
+    assert.equal(publish(conversation).filter(change => change.kind === "upsert").length, conversation.length,
+        "a conversation has no length of our own");
+    assert.deepEqual(publish(conversation), []);
+    conversation[conversation.length - 1] = { ...conversation[conversation.length - 1], text: "A short sentence. And its end." };
+    assert.deepEqual(publish(conversation), [{ kind: "append_text", id: "row-19999", revision: 2, text: " And its end." }]);
     view.close();
 
     const failed = [];
@@ -126,6 +134,7 @@ try {
             async submit(payload, operation) {
                 operation.dispatched();
                 ++dispatches;
+                received = payload.inputs[0].text;
                 if (payload.inputs[0].text === "hold") { confirm_dispatch(); await native_pending; }
                 if (payload.inputs[0].text === "throw") throw new Error("native dispatch failure");
                 return { disposition: "accepted", receipt: payload.operation_id };
@@ -149,6 +158,10 @@ try {
     assert.equal((await native_call(registration_file, "chat-submit", payload)).result.disposition, "accepted");
     assert.equal((await native_call(registration_file, "chat-submit", { inputs: payload.inputs, operation_id, stream_id })).result.disposition, "accepted");
     assert.equal(dispatches, 1, "canonical identical retry executes once");
+    const lengthy = "x".repeat(20 * 1024 * 1024);
+    assert.equal((await native_call(registration_file, "chat-submit", { ...payload, operation_id: nonce(),
+        inputs: [{ kind: "text", text: lengthy }] })).result.disposition, "accepted", "a message has no length of our own");
+    assert(received === lengthy, "a long message arrives whole");
     assert.equal((await native_call(registration_file, "chat-submit", { ...payload, inputs: [{ kind: "text", text: "different" }] })).result.disposition, "rejected");
     assert.equal((await native_call(registration_file, "chat-submit", { ...payload, operation_id: nonce() },
         { provider_session_id: "other" })).result.disposition, "unavailable", "a different captured target cannot mutate this view");
@@ -167,6 +180,14 @@ try {
     projection.publish([{ ...record, kind: "image", resource: replacement, text: "" }], [], state);
     assert.equal((await watch.next()).reset, true);
     assert.equal((await native_call(registration_file, "chat-resource", read)).result.available, false);
+    const album = new Native_chat_projection(() => {}), picture = Buffer.alloc(64 * 1024 * 1024 + 1);
+    assert.throws(() => album.resource(picture, "image/png"), /native_chat_resource_capacity/, "the contract describes no larger one");
+    for (let number = 0; number < 3; ++number) {
+        picture.writeUInt32BE(number);
+        album.resource(picture.subarray(1), "image/png");
+    }
+    projection.publish([{ ...record, text: lengthy }], [], state);
+    assert((await watch.next()).changes.some(change => change.record?.text === lengthy), "a long answer arrives whole");
     const uncertain = { ...payload, operation_id: nonce(), inputs: [{ kind: "text", text: "throw" }] };
     assert.equal((await native_call(registration_file, "chat-submit", uncertain)).result.disposition, "uncertain");
     const pending = { ...payload, operation_id: nonce(), inputs: [{ kind: "text", text: "hold" }] };

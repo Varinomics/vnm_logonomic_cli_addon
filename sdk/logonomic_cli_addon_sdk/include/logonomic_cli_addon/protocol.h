@@ -21,7 +21,8 @@ namespace logonomic::cli_addon {
  * are opaque JSON objects.
  */
 
-/// Limits the host announces in its hello; all four are required.
+/// Limits the host announces in its hello; all four are required. The
+/// defaults are what every peer reads.
 struct Protocol_limits
 {
     std::uint64_t max_frame_bytes                 = limits::k_max_frame_bytes;
@@ -39,6 +40,10 @@ struct Adapter_limits
     std::optional<std::uint64_t> max_in_flight_requests;
     std::optional<std::uint64_t> max_progress_frames_per_request;
 };
+
+/// The JSON bounds that belong to agreed limits. A string may fill a frame
+/// whose size was agreed above k_max_frame_bytes.
+Json_parse_limits json_parse_limits(const Protocol_limits& agreed);
 
 struct Host_hello
 {
@@ -169,6 +174,10 @@ public:
 
     /// Host limits lowered by whatever the adapter hello lowered.
     Protocol_limits effective_limits() const;
+
+    /// What the host may send: the effective limits, and to an adapter that
+    /// names no frame size at most k_max_frame_bytes.
+    Protocol_limits request_limits() const;
 
     bool is_live(std::string_view request_id) const;
     bool is_finished(std::string_view request_id) const;

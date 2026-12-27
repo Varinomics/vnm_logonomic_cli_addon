@@ -22,14 +22,17 @@ identifier grammars, layout and rejection reasons.
 
 Read the host's `hello.limits` when opening a generation. The adapter can
 advertise smaller limits. The effective maximum for each field is inclusive.
-`max_frame_bytes` bounds an encoded frame, `max_json_depth` bounds nesting,
-and `max_in_flight_requests` bounds active requests. A finite
+`max_frame_bytes` bounds an encoded frame; every peer reads
+`k_max_frame_bytes`, and the host sends no more to an adapter that names no
+size. `max_json_depth` bounds nesting, and `max_in_flight_requests` bounds
+active requests. A finite
 `max_progress_frames_per_request` applies for the request's entire lifetime.
 The `k_unlimited_progress_frames` sentinel permits progress throughout a
 long-running request while the runtime paces and coalesces updates. Separate
-bounds apply to strings and members per object. The frame size bounds total
-array elements and document values. See the [core protocol](core_protocol.md)
-for framing, backpressure and failure behavior.
+bounds apply to members per object and, up to `k_max_frame_bytes`, to strings.
+The frame size bounds total array elements and document values. See the
+[core protocol](core_protocol.md) for framing, backpressure and failure
+behavior.
 
 ### Native and composed-envelope proof
 

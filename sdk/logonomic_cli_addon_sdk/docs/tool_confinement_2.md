@@ -1,6 +1,6 @@
-# tool-confinement@1
+# tool-confinement@2
 
-`tool-confinement@1` lets a launch-preparation@3 `prepare` start a program that
+`tool-confinement@2` lets a launch-preparation@3 `prepare` start a program that
 can use exactly the tools of one MCP server the host names. An application that
 offers its own actions to an AI needs this: whatever a person's configuration
 of the same program allows, the program started for the application has no
@@ -27,9 +27,11 @@ person's environment that its sidecar names, so that it finds the profile.
 ```json
 {
   "tool_confinement": {
-    "version": 1,
+    "version": 2,
     "private_directory": "/home/zoe/.local/share/workshop/assistant/org.example.cli/program",
-    "conversation_directory": "/home/zoe/.local/share/workshop/assistant/org.example.cli/conversation",
+    "conversation_directory": "/home/zoe/.local/share/workshop/conversations/4f1c/program",
+    "run_directory": "/home/zoe/.local/share/workshop/conversations/4f1c/run/program",
+    "continue_conversation": false,
     "server": {
       "name": "workshop",
       "command": ["/opt/workshop/vnm_control_mcp"],
@@ -42,10 +44,18 @@ person's environment that its sidecar names, so that it finds the profile.
 - `private_directory` is a directory the host owns for this package and keeps
   between launches. What the program needs to start again lives below it, such
   as an installation.
-- `conversation_directory` is another one. Everything the program records while
-  it runs lives below it: conversations, databases, logs, temporary files. The
-  host decides whether it keeps conversations; it may delete the directory
-  whenever the program has ended, so a program must start without it.
+- `conversation_directory` is another one, for one conversation. What the program
+  needs to go on with the conversation lives below it, and no sign-in and no key.
+  The host decides how long it keeps the conversation, and deletes the directory
+  with it when the program has ended.
+- `run_directory` is for this launch alone, and empty. Everything else that the
+  program records while it runs lives below it: settings, logs, temporary files.
+  The host deletes it when the program has ended, and what a crash left at the
+  latest before it starts the next program for this conversation. Of a link in it
+  the host deletes the link and not what it points to.
+- `continue_conversation` says whether the program goes on with a conversation.
+  Otherwise the directory is empty, and the program begins a new one in it. See
+  "An earlier conversation".
 - `server.command` starts the MCP server on standard input and output. The
   server finds its application through the environment of the program, which
   the program passes on.
@@ -54,10 +64,37 @@ person's environment that its sidecar names, so that it finds the profile.
 `title_instruction` of the request is the whole instruction of the confined
 assistant and replaces the program's own.
 
+## An earlier conversation
+
+With `continue_conversation` the `conversation_directory` is the one of an
+earlier launch by the same package, which may have ended in any way and at any
+time before. The program goes on with the conversation it finds there, and the
+model knows what was said and what the tools returned. The host names the
+profile of the earlier launch again. Everything else of the request can differ
+from then, and the request of now applies: the confinement is the same as for a
+new conversation.
+
+The host keeps the text of the conversation itself, so that a person can read it
+without the program. For every confined program the history of `session-chat@2`
+is therefore what belongs to this launch, and nothing of an earlier one. It stays
+whole when the program shortens the conversation for its model.
+
+A call of a tool that belongs to the history is not made again. One that had no
+result when the program ended stays without a result.
+
+A program can have rules of its own for old conversations, such as one that
+deletes them after some time, or a question before it opens a long one. The
+package sees to it that the host alone decides when a conversation is deleted,
+and that nothing waits for an answer in a terminal that nobody sees.
+
+When the conversation is not there, or the program does not take it up, the
+package gives `conversation_unavailable`, as the reason of a refusal or from
+`list` of `session-chat@2`. It never begins another conversation instead.
+
 ## Finding a program
 
 A host that starts programs only confined says so when it looks for them. While
-the pair is live it adds `"tool_confinement": {"version": 1}` to the `discover`
+the pair is live it adds `"tool_confinement": {"version": 2}` to the `discover`
 request of `launcher-discovery@1`. The package then proposes only programs whose
 start it would try to confine, and none when it finds no such program, even
 where it would propose another one to a host without the member. As for any
@@ -86,7 +123,7 @@ its answer. Their values are not part of any record.
 ```json
 {
   "tool_confinement": {
-    "version": 1,
+    "version": 2,
     "enforced": true,
     "reason": "",
     "tool_names": ["workshop_find_parts", "workshop_propose_order"],
@@ -106,14 +143,14 @@ in the success patch says of the prepared launch, beside
 - it gives the model every result of `server.tools` whole. The server bounds
   them. Where a program takes its limit from the server alone, such as Claude
   Code from `anthropic/maxResultSizeChars`, the server announces it;
-- no configuration outside the two directories applies but the person's sign-in
+- no configuration outside the three directories applies but the person's sign-in
   and model: not one of the working directory, not one named by an inherited
   environment variable. Settings an administrator of the machine enforces are
   outside this promise;
 - it talks to no model provider but those of the person's own choice, does not
   update itself, and downloads nothing that the conversation does not need;
-- it writes nothing about a conversation outside `conversation_directory`, the
-  person's profile included.
+- it writes nothing about a conversation outside `conversation_directory` and
+  `run_directory`, the person's profile included.
 
 `tool_names` gives for each of `server.tools`, in that order, the `label` of
 its records in the program's conversation. A program adds a prefix of its own to
@@ -143,6 +180,7 @@ verified, not by hope: a program it could not identify is not confined.
 | `tool_confinement_capability_missing` | this version of the program lacks something that its confinement needs, and another version can have it |
 | `tool_confinement_launcher_refused` | the command has arguments that would change the configuration |
 | `sign_in_required` | the person is not signed in to the program with this profile |
+| `conversation_unavailable` | the earlier conversation that the program should go on with is not there |
 
 Some programs say only while they run what they made of their settings. Their
 package compares that with `server.tools` before it offers a conversation. When

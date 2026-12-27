@@ -997,6 +997,10 @@ public:
         if (m_behavior != Behavior::SIDECAR_WITHOUT_HANDSHAKE) {
             options.capabilities.push_back(k_profile_storage);
         }
+        if (m_behavior == Behavior::OVERSIZE_FRAME) {
+            // A size that one frame can exceed in a test.
+            options.limits.max_frame_bytes = addon::limits::k_max_frame_bytes;
+        }
         options.capabilities.push_back(k_probe);
         options.capabilities.push_back(k_unadopted);
         if (m_behavior == Behavior::PROVIDER_SURFACES || m_behavior == Behavior::PROVIDER_OBSERVATIONS ||

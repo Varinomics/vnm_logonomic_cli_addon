@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <unordered_set>
 #include <string_view>
 #include <utility>
@@ -23,6 +24,10 @@ constexpr strict::Name_entry<Session_chat_disposition> k_dispositions[] = {
     {Session_chat_disposition::UNCERTAIN,   "uncertain"},
 };
 
+// What a person writes, answers or does in a widget is as long as it is. Only
+// the frame that carries it bounds it.
+constexpr std::size_t k_unbounded = std::numeric_limits<std::size_t>::max();
+
 bool fail(Contract_failure* failure, const char* code, const char* detail)
 {
     if (failure != nullptr) {
@@ -31,7 +36,7 @@ bool fail(Contract_failure* failure, const char* code, const char* detail)
     return false;
 }
 
-bool object_members(const Json_value& value, std::initializer_list<std::string_view> members,
+bool known_members(const Json_value& value, std::initializer_list<std::string_view> members,
     Contract_failure* failure)
 {
     if (!value.is_object()) {
@@ -39,6 +44,15 @@ bool object_members(const Json_value& value, std::initializer_list<std::string_v
     }
     if (strict::unexpected_member(value, members)) {
         return fail(failure, reason::k_unexpected_member, "session chat object has an unexpected member");
+    }
+    return true;
+}
+
+bool object_members(const Json_value& value, std::initializer_list<std::string_view> members,
+    Contract_failure* failure)
+{
+    if (!known_members(value, members, failure)) {
+        return false;
     }
     if (serialize_json(value).size() > k_max_session_chat_batch_bytes) {
         return fail(failure, reason::k_payload_too_large, "session chat value exceeds its wire bound");
@@ -1074,33 +1088,27 @@ std::optional<Session_chat_submit_request> decode_session_chat_submit_request(
     const Json_value& payload, Contract_failure* failure)
 {
     Session_chat_submit_request result;
-    if (!object_members(payload, {"stream_id", "operation_id", "inputs", "note"}, failure) ||
+    if (!known_members(payload, {"stream_id", "operation_id", "inputs", "note"}, failure) ||
         !mutation_identity(payload, result.stream_id, result.operation_id, failure) ||
         (payload.find("note") &&
-            !text_member(payload, "note", k_max_session_chat_note_bytes, false, result.note, failure)))
+            !text_member(payload, "note", k_unbounded, false, result.note, failure)))
     {
         return std::nullopt;
     }
     const auto* inputs = strict::member_of_type(payload, "inputs", Json_type::ARRAY);
-    if (!inputs || inputs->as_array().empty() || inputs->as_array().size() > k_max_session_chat_inputs) {
-        fail(failure, reason::k_frame_violation, "session chat inputs are missing or exceed their bound");
+    if (!inputs || inputs->as_array().empty()) {
+        fail(failure, reason::k_frame_violation, "session chat inputs are missing");
         return std::nullopt;
     }
-    std::size_t text_bytes = 0;
     for (const auto& value : inputs->as_array()) {
         Session_chat_input input;
         if (!enum_member(value, "kind", k_input_kinds, input.kind, failure)) {
             return std::nullopt;
         }
         if (input.kind == Session_chat_input_kind::TEXT) {
-            if (!object_members(value, {"kind", "text"}, failure) ||
-                !text_member(value, "text", k_max_session_chat_submit_bytes, false, input.text, failure))
+            if (!known_members(value, {"kind", "text"}, failure) ||
+                !text_member(value, "text", k_unbounded, false, input.text, failure))
             {
-                return std::nullopt;
-            }
-            text_bytes += input.text.size();
-            if (text_bytes > k_max_session_chat_submit_bytes) {
-                fail(failure, reason::k_payload_too_large, "session chat input text exceeds its bound");
                 return std::nullopt;
             }
         }
@@ -1131,13 +1139,13 @@ std::optional<Session_chat_respond_request> decode_session_chat_respond_request(
     const Json_value& payload, Contract_failure* failure)
 {
     Session_chat_respond_request result;
-    if (!object_members(payload, {"stream_id", "operation_id", "request_id", "revision", "kind", "response"},
+    if (!known_members(payload, {"stream_id", "operation_id", "request_id", "revision", "kind", "response"},
             failure) ||
         !mutation_identity(payload, result.stream_id, result.operation_id, failure) ||
         !identity_member(payload, "request_id", result.request_id, failure) ||
         !integer_member(payload, "revision", 1, k_max_session_chat_revision, result.revision, failure) ||
         !enum_member(payload, "kind", k_response_kinds, result.kind, failure) ||
-        !data_member(payload, "response", result.response, failure, k_max_session_chat_submit_bytes))
+        !data_member(payload, "response", result.response, failure, k_unbounded))
     {
         return std::nullopt;
     }
@@ -1165,7 +1173,7 @@ std::optional<Session_chat_app_action_request> decode_session_chat_app_action_re
     const Json_value& payload, Contract_failure* failure)
 {
     Session_chat_app_action_request result;
-    if (!object_members(payload, {"stream_id", "operation_id", "message_id", "record_id", "widget_id",
+    if (!known_members(payload, {"stream_id", "operation_id", "message_id", "record_id", "widget_id",
             "tool_call_id", "resource_id", "resource_version", "name", "arguments"}, failure) ||
         !mutation_identity(payload, result.stream_id, result.operation_id, failure) ||
         !identity_member(payload, "message_id", result.message_id, failure) ||
@@ -1175,7 +1183,23 @@ std::optional<Session_chat_app_action_request> decode_session_chat_app_action_re
         !identity_member(payload, "resource_id", result.resource_id, failure) ||
         !identity_member(payload, "resource_version", result.resource_version, failure) ||
         !identity_member(payload, "name", result.name, failure) ||
-        !data_member(payload, "arguments", result.arguments, failure, k_max_session_chat_submit_bytes))
+        !data_member(payload, "arguments", result.arguments, failure, k_unbounded))
+    {
+        return std::nullopt;
+    }
+    return result;
+}
+
+Json_value encode_session_chat_interrupt_request(const Session_chat_interrupt_request& request)
+{
+    return encode_mutation_identity(request.stream_id, request.operation_id);
+}
+std::optional<Session_chat_interrupt_request> decode_session_chat_interrupt_request(
+    const Json_value& payload, Contract_failure* failure)
+{
+    Session_chat_interrupt_request result;
+    if (!object_members(payload, {"stream_id", "operation_id"}, failure) ||
+        !mutation_identity(payload, result.stream_id, result.operation_id, failure))
     {
         return std::nullopt;
     }

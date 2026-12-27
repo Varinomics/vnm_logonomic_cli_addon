@@ -12,7 +12,7 @@
 namespace logonomic::cli_addon {
 
 /**
- * @brief tool-confinement@1 (docs/tool_confinement_1.md): the independently
+ * @brief tool-confinement@2 (docs/tool_confinement_2.md): the independently
  * versioned `tool_confinement` member of a launch-preparation@3 `prepare`
  * request and of its success patch. The program that the prepared launch
  * starts can use exactly the tools of one MCP server the host names. Of the
@@ -37,11 +37,17 @@ struct Confined_tool_server
 
 struct Tool_confinement_request
 {
-    // Both are the host's. The first one stays between launches, for what the
-    // program needs to start again; the second one holds every record of a
-    // conversation, and the host may delete it whenever the program has ended.
+    // All three are the host's. The first one stays between launches, for what
+    // the program needs to start again. The second one is for one conversation
+    // and what the program needs to go on with it. Everything else that the
+    // program records is for the third one, which the host deletes when the
+    // program has ended.
     std::string          private_directory;
     std::string          conversation_directory;
+    std::string          run_directory;
+    // The second one holds the conversation of an earlier launch, and the
+    // program goes on with it. Otherwise it is empty.
+    bool                 continue_conversation = false;
     Confined_tool_server server;
 };
 

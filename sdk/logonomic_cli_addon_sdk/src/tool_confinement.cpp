@@ -86,6 +86,8 @@ Json_value encode_tool_confinement_request(const Tool_confinement_request& reque
     payload.set("version",                Json_value(k_tool_confinement_version));
     payload.set("private_directory",      Json_value(request.private_directory));
     payload.set("conversation_directory", Json_value(request.conversation_directory));
+    payload.set("run_directory",          Json_value(request.run_directory));
+    payload.set("continue_conversation",  Json_value(request.continue_conversation));
     payload.set("server",                 std::move(server));
     return payload;
 }
@@ -98,15 +100,18 @@ std::optional<Tool_confinement_request> decode_tool_confinement_request(
         return std::nullopt;
     };
     if (!payload.is_object() ||
-        strict::unexpected_member(payload, {"version", "private_directory", "conversation_directory", "server"}) ||
+        strict::unexpected_member(payload,
+            {"version", "private_directory", "conversation_directory", "run_directory", "continue_conversation",
+                "server"}) ||
         !strict::integer_member(payload, "version", k_tool_confinement_version, k_tool_confinement_version))
     {
-        return defect("tool_confinement is not a version 1 record");
+        return defect("tool_confinement has an unsupported version or shape");
     }
     Tool_confinement_request request;
     for (const auto& [name, directory] : {
              std::pair{"private_directory",      &request.private_directory},
-             std::pair{"conversation_directory", &request.conversation_directory}})
+             std::pair{"conversation_directory", &request.conversation_directory},
+             std::pair{"run_directory",          &request.run_directory}})
     {
         const auto* value = strict::string_member(payload, name);
         if (!value || !strict::is_bounded_absolute_path(*value) ||
@@ -116,6 +121,11 @@ std::optional<Tool_confinement_request> decode_tool_confinement_request(
         }
         *directory = *value;
     }
+    const auto* continues = strict::member_of_type(payload, "continue_conversation", Json_type::BOOLEAN);
+    if (!continues) {
+        return defect("tool_confinement does not say whether an earlier conversation goes on");
+    }
+    request.continue_conversation = continues->as_boolean();
 
     const auto* server = object_member(payload, "server", {"name", "command", "tools"});
     const auto* name   = server ? strict::string_member(*server, "name") : nullptr;
@@ -164,7 +174,7 @@ std::optional<Tool_confinement_acknowledgment> decode_tool_confinement_acknowled
         (!reason->empty() && !is_valid_reason_code(*reason)))
     {
         report(out_failure, reason::k_launch_patch_invalid,
-            "tool_confinement is not {version: 1, enforced, reason, tool_names, environment_names}, "
+            "tool_confinement must match {version, enforced, reason, tool_names, environment_names}, "
             "with a reason exactly when it is not enforced");
         return std::nullopt;
     }

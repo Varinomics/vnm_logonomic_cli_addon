@@ -12,9 +12,12 @@ sequencing rules; `frame.h` implements the transport framing;
 The host writes to the adapter's `stdin` and reads the adapter's `stdout`.
 Frames are UTF-8 JSON objects terminated by a single `\n` (0x0A). A frame's
 size is its JSON text plus the terminator and is at most the effective
-`max_frame_bytes`. A frame contains no raw 0x0A or 0x0D byte - JSON escaping
-carries line breaks inside strings - so `\r\n` is a violation. An empty line
-is a violation. Bytes on `stdout` that are not a valid frame are a violation.
+`max_frame_bytes`. Every peer reads frames of `k_max_frame_bytes`. A host whose
+transport carries more names more in its hello, at most
+`k_max_negotiated_frame_bytes`, and both sides hold a long frame as its bytes
+arrive. A frame contains no raw 0x0A or 0x0D byte - JSON escaping carries line
+breaks inside strings - so `\r\n` is a violation. An empty line is a violation.
+Bytes on `stdout` that are not a valid frame are a violation.
 `stderr` is free-form diagnostics, drained by the host into a bounded ring and
 never interpreted.
 
@@ -22,7 +25,8 @@ JSON is strict RFC 8259 with these bounds: the frame size, `max_json_depth`
 levels of nesting (the frame object is level 1), `k_max_json_members` members
 per object, `k_max_json_string_bytes` per string, exact `int64` integers,
 finite doubles, strict RFC 3629 UTF-8, no byte-order mark, no duplicate
-member names.
+member names. Where the agreed frame size is above `k_max_frame_bytes`, a
+string may fill the frame.
 
 ## Messages of generation 1
 
@@ -37,7 +41,7 @@ Host to adapter:
 {"type":"hello","core_protocol_generations":[1],
  "package_id":"org.example.unknown-fixture",
  "generation_digest":"<64 hex>","generation_nonce":"<32 hex>",
- "limits":{"max_frame_bytes":4194304,"max_json_depth":32,
+ "limits":{"max_frame_bytes":4294967295,"max_json_depth":32,
            "max_in_flight_requests":64,"max_progress_frames_per_request":9223372036854775807},
  "host":{"product":"logonomic","version":"<informational>"}}
 {"type":"invoke","request_id":"r1","capability_id":"profile-storage","version":1,
@@ -80,10 +84,12 @@ non-negative integer, `progress.total` is optional and not below `completed`,
    `k_hello_deadline_ms`, or the generation fails with `hello_timeout`.
 2. `limits` in the adapter hello are optional. Each present value is at most
    the host's; a larger value is a violation. The effective limit is the
-   smaller. The host never sends a frame larger than the effective
-   `max_frame_bytes` or deeper than the effective `max_json_depth`: an
-   invocation whose encoded frame would exceed either fails locally with
-   status `error`, reason `payload_too_large`, and is not sent.
+   smaller. An adapter that leaves `max_frame_bytes` out takes the host's value
+   for the frames it writes and reads frames of `k_max_frame_bytes`; the SDK
+   runtime always names the size it reads. The host never sends a frame larger
+   than that size or deeper than the effective `max_json_depth`: an invocation
+   whose encoded frame would exceed either fails locally with status `error`,
+   reason `payload_too_large`, and is not sent.
 3. `capabilities` lists `(capability_id, version)` pairs without duplicates.
    Only pairs that also have a valid sidecar and a host-adopted version become
    live.
@@ -208,7 +214,9 @@ What a caller receives when no adapter result decides:
   the host could not retain another frame while its receiver was busy. The
   pending-frame admission budget is
   `k_max_stdin_queue_bytes + k_max_link_frame_bytes`, accounting for payload
-  capacity and frame records rather than exact allocator/container overhead.
+  capacity and frame records rather than exact allocator/container overhead. A
+  frame above `k_max_frame_bytes` counts as that size, so its length alone never
+  retires a generation.
   Stderr retains its separate canonical tail. Overflow stops and reaps only
   that generation independently of receiver event dispatch. It is a storage bound, not a
   time-based rate limit or a claim that the buffered frames were malformed.

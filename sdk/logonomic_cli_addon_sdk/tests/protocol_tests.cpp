@@ -320,6 +320,30 @@ bool test_session_tracker_rules()
         ok &= check(!tracker.accept(addon::Adapter_message(hello), &violation) && violation.reason_code == addon::reason::k_frame_violation, id,
             "adapter limit above the host's");
     }
+    // An adapter that names no frame size may use the host's, and reads the
+    // size every peer reads.
+    {
+        addon::Host_hello host = sample_host_hello();
+        host.limits.max_frame_bytes = addon::limits::k_max_negotiated_frame_bytes;
+        addon::Session_tracker silent(host);
+        ok &= check(silent.accept(addon::Adapter_message(sample_adapter_hello()), &violation), id,
+            "hello without limits accepted");
+        ok &= check(
+            silent.effective_limits().max_frame_bytes == addon::limits::k_max_negotiated_frame_bytes &&
+            silent.request_limits().max_frame_bytes   == addon::limits::k_max_frame_bytes,
+            id, "a size the adapter does not name is not used for requests");
+
+        addon::Session_tracker naming(host);
+        addon::Adapter_hello hello = sample_adapter_hello();
+        hello.limits.max_frame_bytes = addon::limits::k_max_negotiated_frame_bytes;
+        ok &= check(naming.accept(addon::Adapter_message(hello), &violation), id, "the host's own size accepted");
+        ok &= check(naming.request_limits().max_frame_bytes == addon::limits::k_max_negotiated_frame_bytes, id,
+            "requests may use the size both sides name");
+        ok &= check(
+            addon::json_parse_limits(silent.request_limits()).max_string_bytes == addon::limits::k_max_json_string_bytes &&
+            addon::json_parse_limits(naming.request_limits()).max_string_bytes == addon::limits::k_max_negotiated_frame_bytes,
+            id, "a string may fill a frame above the size every peer reads");
+    }
     // Progress lifetime does not consume a request's correlation state.
     {
         addon::Session_tracker tracker(sample_host_hello());
@@ -355,6 +379,7 @@ bool test_session_tracker_rules()
         ok &= check(tracker.accept(addon::Adapter_message(addon::Capabilities_message{}), &violation), id, "empty capabilities accepted");
         ok &= check(tracker.effective_limits().max_frame_bytes == 1024 && tracker.effective_limits().max_json_depth == addon::limits::k_max_json_depth, id,
             "effective limits are the smaller of host and adapter");
+        ok &= check(tracker.request_limits().max_frame_bytes == 1024, id, "requests keep to the size the adapter names");
 
         addon::Result_message result;
         result.request_id = "r1";

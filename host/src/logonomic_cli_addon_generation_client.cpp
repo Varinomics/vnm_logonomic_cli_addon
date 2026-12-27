@@ -93,6 +93,11 @@ constexpr std::size_t k_link_read_chunk_bytes = 64 * 1024;
 constexpr std::uint64_t k_max_link_queue_bytes =
     limits::k_max_stdin_queue_bytes + limits::k_max_link_frame_bytes;
 
+std::uint64_t inbound_charge(const link::Frame& frame)
+{
+    return sdk::frame_queue_charge(sizeof(link::Frame) + frame.payload.capacity());
+}
+
 // A failed worker-side start gives a custodian enough time to observe control
 // EOF and clean up before the worker kills and reaps that direct child.
 constexpr milliseconds k_failed_start_custodian_wait{
@@ -429,7 +434,8 @@ struct Generation_client::Impl
 
     // Protocol (broker thread).
     std::optional<sdk::Session_tracker> tracker;
-    sdk::Json_parse_limits              parse_limits;
+    sdk::Json_parse_limits              parse_limits;           // what the adapter may send
+    sdk::Json_parse_limits              request_parse_limits;   // what it reads
     sdk::Protocol_limits                effective_limits;
     bool                                started_received = false;
     std::int64_t                        supervisor_pid   = 0;
@@ -550,7 +556,7 @@ bool Generation_client::Impl::admit_inbound(link::Frame frame)
             inbound_stderr_pending = true;
         }
         else {
-            const std::uint64_t charge = sizeof(link::Frame) + frame.payload.capacity();
+            const std::uint64_t charge = inbound_charge(frame);
             if (inbound_overflowed) {
                 return false;
             }
@@ -561,7 +567,7 @@ bool Generation_client::Impl::admit_inbound(link::Frame frame)
                 // A frame currently being processed by the GUI remains
                 // charged; only queued frames are released here.
                 for (const link::Frame& queued : inbound) {
-                    inbound_bytes -= sizeof(link::Frame) + queued.payload.capacity();
+                    inbound_bytes -= inbound_charge(queued);
                 }
                 inbound.clear();
             }
@@ -675,7 +681,7 @@ void Generation_client::Impl::drain_inbound()
             }
             frame.emplace(std::move(inbound.front()));
             inbound.pop_front();
-            charge = sizeof(link::Frame) + frame->payload.capacity();
+            charge = inbound_charge(*frame);
         }
         drain_inbound_stderr();
         if (!guard) {
@@ -757,13 +763,12 @@ bool Generation_client::Impl::enqueue(Outgoing::Kind kind, std::vector<std::uint
 #endif
     {
         const std::lock_guard lock(outgoing_mutex);
-        if (kind == Outgoing::Kind::LINK &&
-            outgoing_link_bytes + bytes.size() > k_max_link_queue_bytes)
-        {
-            return false;
-        }
         if (kind == Outgoing::Kind::LINK) {
-            outgoing_link_bytes += bytes.size();
+            const std::uint64_t charge = sdk::frame_queue_charge(bytes.size());
+            if (outgoing_link_bytes + charge > k_max_link_queue_bytes) {
+                return false;
+            }
+            outgoing_link_bytes += charge;
         }
         outgoing.push_back(Outgoing{kind, std::move(bytes), 0, 0});
     }
@@ -972,14 +977,13 @@ void Generation_client::Impl::on_control_message(protocol::Message message)
         hello.package_id        = package_id;
         hello.generation_digest = digest;
         hello.generation_nonce  = nonce;
-        hello.limits            = sdk::Protocol_limits{};
         hello.host_product      = k_host_product;
         const QString version   = QCoreApplication::applicationVersion();
         hello.host_version      = version.isEmpty() ? std::string("unversioned") : to_std(version);
+        hello.limits.max_frame_bytes = limits::k_max_negotiated_frame_bytes;
         tracker.emplace(hello);
-        effective_limits       = hello.limits;
-        parse_limits.max_bytes = effective_limits.max_frame_bytes;
-        parse_limits.max_depth = static_cast<std::size_t>(effective_limits.max_json_depth);
+        effective_limits = hello.limits;
+        parse_limits     = sdk::json_parse_limits(effective_limits);
         if (!send_link_frame(sdk::encode_host_message(sdk::Host_message(hello)))) {
             retire_internal(
                 Retirement_reason_kind::PROTOCOL_VIOLATION,
@@ -1117,7 +1121,16 @@ void Generation_client::Impl::on_link_frame(link::Frame frame)
             }
             const std::string_view text(reinterpret_cast<const char*>(frame.payload.data()), frame.payload.size());
             sdk::Contract_failure failure;
-            const std::optional<sdk::Adapter_message> message = sdk::decode_adapter_message(text, parse_limits, &failure);
+            std::optional<sdk::Adapter_message> message;
+            // The supervisor holds the stream to the size the host named; the
+            // adapter may have agreed on less. The link carries no newline.
+            if (text.size() + 1 > parse_limits.max_bytes) {
+                failure.reason_code = reason::k_oversize_frame;
+                failure.detail      = "adapter frame above the agreed size";
+            }
+            else {
+                message = sdk::decode_adapter_message(text, parse_limits, &failure);
+            }
             if (!message) {
                 record("violation", failure.reason_code);
                 retire_internal(Retirement_reason_kind::PROTOCOL_VIOLATION, failure.reason_code, failure.detail, true);
@@ -1136,9 +1149,9 @@ void Generation_client::Impl::on_link_frame(link::Frame frame)
                 return;
             }
             if (std::get_if<sdk::Adapter_hello>(&*message)) {
-                effective_limits       = tracker->effective_limits();
-                parse_limits.max_bytes = effective_limits.max_frame_bytes;
-                parse_limits.max_depth = static_cast<std::size_t>(effective_limits.max_json_depth);
+                effective_limits     = tracker->effective_limits();
+                parse_limits         = sdk::json_parse_limits(effective_limits);
+                request_parse_limits = sdk::json_parse_limits(tracker->request_limits());
                 return;
             }
             if (std::get_if<sdk::Capabilities_message>(&*message)) {
@@ -1418,6 +1431,8 @@ bool Generation_client::Impl::initialize_custody(
     for (const std::uint16_t generation : sdk::k_supported_core_protocol_generations) {
         start.core_protocol_generations.push_back(generation);
     }
+    start.limits.max_frame_bytes      = limits::k_max_negotiated_frame_bytes;
+    start.limits.max_link_frame_bytes = limits::k_max_negotiated_frame_bytes;
     // The inherited link handle is allocated only when the custody channels
     // exist. Its signed 64-bit decimal form is at most 19 bytes, so prove the
     // complete start envelope with that valid positive placeholder before
@@ -1713,7 +1728,7 @@ void Generation_client::Impl::run_reader()
 
     std::vector<std::uint8_t> control_buffer(limits::k_max_control_message_bytes);
     std::uint8_t              chunk[k_link_read_chunk_bytes];
-    link::Frame_reader        frame_reader(limits::k_max_link_frame_bytes);
+    link::Frame_reader        frame_reader(limits::k_max_negotiated_frame_bytes);
     bool control_open              = true;
     bool link_open                 = true;
     bool custodian_alive           = true;
@@ -1804,7 +1819,7 @@ void Generation_client::Impl::run_reader()
                     ++item;
                     continue;
                 }
-                outgoing_link_bytes -= item->bytes.size() - item->offset;
+                outgoing_link_bytes -= sdk::frame_queue_charge(item->bytes.size());
                 item = pending.erase(item);
             }
         }
@@ -1814,7 +1829,7 @@ void Generation_client::Impl::run_reader()
                 case Outgoing::Kind::LINK: {
                     if (!link_open) {
                         const std::lock_guard lock(outgoing_mutex);
-                        outgoing_link_bytes -= item.bytes.size() - item.offset;
+                        outgoing_link_bytes -= sdk::frame_queue_charge(item.bytes.size());
                         pending.pop_front();
                         continue;
                     }
@@ -1854,11 +1869,11 @@ void Generation_client::Impl::run_reader()
                         continue;
                     }
                     item.offset += written.bytes;
-                    {
-                        const std::lock_guard lock(outgoing_mutex);
-                        outgoing_link_bytes -= written.bytes;
-                    }
                     if (item.offset == item.bytes.size()) {
+                        {
+                            const std::lock_guard lock(outgoing_mutex);
+                            outgoing_link_bytes -= sdk::frame_queue_charge(item.bytes.size());
+                        }
                         pending.pop_front();
                         continue;
                     }
@@ -2220,7 +2235,7 @@ Send_outcome Generation_client::send_invoke(
     request.deadline_ms = deadline_ms;
     const sdk::Json_value object = sdk::encode_host_message(sdk::Host_message(request));
     std::string frame;
-    if (const auto refusal = sdk::encode_request_frame(object, impl.parse_limits, frame)) {
+    if (const auto refusal = sdk::encode_request_frame(object, impl.request_parse_limits, frame)) {
         impl.record("payload_too_large", refusal->bound);
         outcome.reason_code = QString::fromLatin1(reason::k_payload_too_large);
         outcome.message     = QString::fromStdString(refusal->detail);

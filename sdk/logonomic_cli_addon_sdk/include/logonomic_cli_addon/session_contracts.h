@@ -426,7 +426,7 @@ std::optional<Json_value> decode_resume_record(const Json_value& value, Contract
 struct Resume_prepare_request
 {
     Session_launch_context context;
-    std::string            title_instruction;   // at most k_max_title_instruction_bytes
+    std::string            title_instruction;
     Json_value             resume_record = Json_value::object();
     std::optional<Startup_observer_offer> startup_observer = std::nullopt;
 };

@@ -391,12 +391,11 @@ std::optional<Prepare_request> decode_prepare_request(
     if (request.working_directory.size() > limits::k_max_working_directory_bytes ||
         request.working_directory.find('\0') != std::string::npos ||
         !is_valid_utf8(request.working_directory) ||
-        request.title_instruction.size() > limits::k_max_title_instruction_bytes ||
         request.title_instruction.find('\0') != std::string::npos ||
         !is_valid_utf8(request.title_instruction))
     {
         report(out_failure, reason::k_payload_too_large,
-            "working_directory or title_instruction exceeds its byte bound or contains NUL");
+            "working_directory exceeds its byte bound, or it or title_instruction is not UTF-8 or contains NUL");
         return std::nullopt;
     }
     if (assets->as_array().size() > limits::k_max_managed_assets) {

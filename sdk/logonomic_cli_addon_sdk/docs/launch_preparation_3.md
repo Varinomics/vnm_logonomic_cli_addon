@@ -42,8 +42,9 @@ evaluation that supplies this launcher. It follows the public `Launch_environmen
 codec and preserves overrides and removals. The adapter must preserve the selected
 launcher and shell semantics when proposing replacement argv.
 `working_directory` is valid UTF-8 and at most 4096 bytes;
-`title_instruction` is valid UTF-8 and at most 4096 bytes; neither contains
-NUL. `declared_assets` is the admitted
+`title_instruction` is valid UTF-8 of any length that a frame of the connection
+can carry, so an adapter hands a long one to its program in a file, not in the
+returned argv or environment; neither contains NUL. `declared_assets` is the admitted
 managed-assets@1 list, or an empty list, with at most 64 distinct canonical
 paths below `assets/`. `profile_storage` is present only when the host supplies
 that context and follows profile-storage@1.
@@ -92,7 +93,7 @@ preparation path.
 
 A `prepare` request may also carry the `initial_prompt` member of
 [interactive-initial-prompt@1](interactive_initial_prompt_1.md) and the
-`tool_confinement` member of [tool-confinement@1](tool_confinement_1.md);
+`tool_confinement` member of [tool-confinement@2](tool_confinement_2.md);
 without them, this request and result grammar is unchanged.
 
 ## Invocation disposition and optional replacement

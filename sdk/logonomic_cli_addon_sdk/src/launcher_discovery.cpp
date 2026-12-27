@@ -333,7 +333,7 @@ std::optional<Discover_request> decode_discover_request(const Json_value& payloa
         if (!confinement->is_object() || strict::unexpected_member(*confinement, {"version"}) ||
             !strict::integer_member(*confinement, "version", k_tool_confinement_version, k_tool_confinement_version))
         {
-            report(out_failure, reason::k_frame_violation, "tool_confinement is not a version 1 record");
+            report(out_failure, reason::k_frame_violation, "tool_confinement has an unsupported version or shape");
             return std::nullopt;
         }
         request.confined = true;

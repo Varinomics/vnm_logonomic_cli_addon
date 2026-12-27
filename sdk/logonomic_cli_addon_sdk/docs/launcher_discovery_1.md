@@ -60,7 +60,7 @@ bytes. `platform` follows the package platform-ID grammar. The ambient object
 is bounded to the eight baseline names plus 32 declared names and applies the
 same name, value and Windows case-folding rules as the ambient view above. A
 host that starts programs only confined adds one member, see "Finding a
-program" in `tool_confinement_1.md`.
+program" in `tool_confinement_2.md`.
 
 Success payload:
 

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <thread>
 
@@ -92,7 +93,7 @@ std::string drain(addon::Session_chat_channel& channel, Context& context,
     std::vector<Record>& observed, std::string cursor = {})
 {
     addon::Contract_failure failure;
-    for (unsigned page = 0; page != 2048; ++page) {
+    for (;;) {
         addon::Session_chat_observe_request request{stream, cursor};
         auto batch = channel.observe(context, request, &failure);
         require(batch.has_value(), "valid observe must succeed");
@@ -182,8 +183,37 @@ void contracts()
     observe = addon::encode_session_chat_observe_request({stream, {}});
     observe.set("window_ms", addon::Json_value(100));
     require(!addon::decode_session_chat_observe_request(observe, &failure), "the live contract cannot be converted into short polling windows");
-    auto submit = addon::encode_session_chat_submit_request(text_request(std::string(32, 'b'), std::string(49153, 'x')));
-    require(!addon::decode_session_chat_submit_request(submit, &failure), "human input has its independent 48KiB limit");
+    auto lengthy = text_request(std::string(32, 'b'), std::string(200000, 'x'));
+    lengthy.inputs.resize(100, {addon::Session_chat_input_kind::TEXT, "One more.", {}, {}});
+    auto submit = addon::encode_session_chat_submit_request(lengthy);
+    const auto whole = addon::decode_session_chat_submit_request(submit, &failure);
+    require(whole && whole->inputs.size() == 100 && whole->inputs.front().text == lengthy.inputs.front().text,
+        "what a person sends arrives whole, however long it is");
+    auto answer = addon::Json_value::object();
+    answer.set("answers", addon::Json_value(std::string(200000, 'x')));
+    addon::Session_chat_respond_request reply;
+    reply.stream_id    = stream;
+    reply.operation_id = std::string(32, 'b');
+    reply.request_id   = "native-request";
+    reply.revision     = 1;
+    reply.response     = answer;
+    const auto answered = addon::decode_session_chat_respond_request(
+        addon::encode_session_chat_respond_request(reply), &failure);
+    require(answered && answered->response == answer, "a long answer to a request arrives whole");
+    addon::Session_chat_app_action_request action;
+    action.stream_id        = stream;
+    action.operation_id     = std::string(32, 'b');
+    action.message_id       = "message";
+    action.record_id        = "record";
+    action.widget_id        = "widget";
+    action.tool_call_id     = "call";
+    action.resource_id      = "resource";
+    action.resource_version = "1";
+    action.name             = "save";
+    action.arguments        = answer;
+    const auto acted = addon::decode_session_chat_app_action_request(
+        addon::encode_session_chat_app_action_request(action), &failure);
+    require(acted && acted->arguments == answer, "long arguments of an app action arrive whole");
     submit = addon::encode_session_chat_submit_request(text_request(std::string(32, 'b'), std::string("a\0b", 3)));
     require(!addon::decode_session_chat_submit_request(submit, &failure), "human input cannot contain NUL");
     auto noted = text_request(std::string(32, 'b'), "Continue.");
@@ -195,8 +225,13 @@ void contracts()
     require(carried && carried->note == noted.note && carried->inputs.size() == 1 &&
         carried->inputs[0].text == "Continue.", "the host's note stays apart from what the person wrote");
     noted.note.assign(16385, 'x');
+    const auto longer = addon::decode_session_chat_submit_request(
+        addon::encode_session_chat_submit_request(noted), &failure);
+    require(longer && longer->note == noted.note && longer->inputs.front().text == "Continue.",
+        "a note beyond 16 KiB arrives whole with the original input");
+    noted.note = std::string("a\0b", 3);
     require(!addon::decode_session_chat_submit_request(addon::encode_session_chat_submit_request(noted), &failure),
-        "a note has its own bound");
+        "a note cannot contain NUL");
     for (auto disposition : {addon::Session_chat_disposition::ACCEPTED, addon::Session_chat_disposition::REJECTED,
             addon::Session_chat_disposition::UNAVAILABLE, addon::Session_chat_disposition::UNCERTAIN})
     {
@@ -278,9 +313,6 @@ void pagination_and_reconciliation()
     require(seen.size() == 1, "same cursor after an empty response observes subsequent transcript data");
     auto wrong = channel.observe(context, {std::string(32, 'd'), cursor}, &failure);
     require(!wrong, "a different stream cannot use this channel's cursor");
-    channel.replace_records({record("oversize", std::string(addon::k_max_session_chat_retained_bytes + 1, 'x'))});
-    require(!channel.observe(context, {stream, cursor}, &failure) && failure.reason_code == "session_chat_resync_required",
-        "finite retained-state exhaustion must explicitly require resync");
 }
 
 void coalescing_preserves_unacknowledged_page()
@@ -330,60 +362,104 @@ void a_block_that_returned_between_two_pages_arrives()
     }
 }
 
-void coalesced_revisions_cannot_exceed_the_exposed_state_bound()
+// Whether a source tells its whole conversation or what has changed in it, the reader gets the same, wherever it stands
+// when a change comes.
+void a_reader_follows_every_kind_of_change()
 {
     Context context;
-    unsigned dispatched = 0;
-    addon::Session_chat_channel channel(stream, {[&](addon::Invocation_context&, const addon::Session_chat_submit_request&) {
-        ++dispatched;
-        return addon::Session_chat_mutation_result{addon::Session_chat_disposition::ACCEPTED, {}, {}};
-    }});
-    channel.set_features({{"input_text", true, {}}});
-    channel.set_input_available(true);
-    addon::Contract_failure failure;
-    std::vector<Record> desired;
-    for (unsigned index = 0; index != 10; ++index) {
-        desired.push_back(record("record-" + std::to_string(index), {}));
-    }
-    require(channel.replace_records(desired), "initial empty native records are valid");
-    std::vector<Record> seen;
-    auto cursor = drain(channel, context, seen);
-    constexpr std::size_t body_bytes = 1024 * 1024;
-    bool resync_required = false;
-    // Every native snapshot contains only one MiB. Before the later shrink
-    // deltas are exposed, a new native revision grows the preceding record.
-    // This public-wire oracle must not accumulate an unbounded old projection.
-    for (int index = 9; index >= 0 && !resync_required; --index) {
-        for (auto& value : desired) value.text.clear();
-        desired[index].text.assign(body_bytes, static_cast<char>('a' + index));
-        require(channel.replace_records(desired, &failure), "each one-MiB native snapshot remains within its own bound");
-        for (unsigned page = 0; page != 128 && seen[index].text.size() != body_bytes; ++page) {
-            const addon::Session_chat_observe_request request{stream, cursor, 1};
-            const auto batch = channel.observe(context, request, &failure);
-            if (!batch) {
-                require(failure.reason_code == "session_chat_resync_required", "exposed-state exhaustion must report explicit resync");
-                resync_required = true;
-                break;
-            }
-            const auto replay = channel.observe(context, request, &failure);
-            require(replay && addon::serialize_json(addon::encode_session_chat_batch(*replay)) ==
-                addon::serialize_json(addon::encode_session_chat_batch(*batch)),
-                "retained-state accounting cannot charge a replay twice or rewrite its page");
-            for (const auto& change : batch->changes) apply(seen, change);
-            std::size_t exposed_bytes = 0;
-            for (const auto& value : seen) {
-                exposed_bytes += value.id.size() + value.role.size() + value.label.size() + value.text.size();
-            }
-            require(exposed_bytes <= addon::k_max_session_chat_retained_bytes,
-                "every exposed intermediate state must fit the text and string-metadata bound");
-            cursor = batch->cursor;
+    addon::Session_chat_channel whole(stream);
+    addon::Session_chat_channel changes(stream);
+    std::vector<Record> native;
+    std::vector<Record> seen_whole;
+    std::vector<Record> seen_changes;
+    std::string cursor_whole;
+    std::string cursor_changes;
+    std::mt19937 generator; // Every run does the same steps.
+    const auto draw = [&](std::size_t count) { return static_cast<std::size_t>(generator()) % count; };
+    const auto page = [&](addon::Session_chat_channel& channel, std::vector<Record>& seen, std::string& cursor) {
+        if (seen == native) {
+            return; // Without anything new, a page is waited for.
         }
-        require(resync_required || seen[index].text.size() == body_bytes, "bounded pages must make progress or explicitly require resync");
+        addon::Contract_failure failure;
+        const auto batch = channel.observe(context, {stream, cursor, static_cast<std::uint32_t>(1 + draw(3))}, &failure);
+        require(batch.has_value(), "a page arrives between two changes");
+        for (const auto& change : batch->changes) {
+            apply(seen, change);
+        }
+        cursor = batch->cursor;
+    };
+    for (unsigned step = 0; step != 4000; ++step) {
+        Change change;
+        change.kind     = Kind::UPSERT;
+        const auto at   = native.empty() ? 0 : draw(native.size());
+        const auto kind = native.size() < 3 ? 0 : draw(5);
+        if (kind == 0) {
+            // An ID that was there before begins again with its first revision.
+            const std::string text(draw(40000), static_cast<char>('a' + draw(26)));
+            change.record    = record("row-" + std::to_string(draw(40)), text);
+            const auto known = std::find_if(native.begin(), native.end(),
+                [&](const Record& item) { return item.id == change.record.id; });
+            if (known != native.end()) {
+                change.record.revision = known->revision + 1;
+                native.erase(known);
+            }
+        }
+        else
+        if (kind == 1) {
+            change.record       = native[at];
+            change.record.label = "step " + std::to_string(step);
+            ++change.record.revision;
+            native.erase(native.begin() + at);
+        }
+        else
+        if (kind == 2) {
+            change.kind = Kind::REMOVE;
+            change.id   = native[at].id;
+            native.erase(native.begin() + at);
+        }
+        else {
+            auto& grown     = native[at];
+            change.kind     = Kind::APPEND_TEXT;
+            change.id       = grown.id;
+            change.revision = ++grown.revision;
+            change.text     = std::string(1 + draw(9000), 'z');
+            grown.text += change.text;
+        }
+        if (change.kind == Kind::UPSERT) {
+            const auto place = draw(native.size() + 1);
+            change.after_id  = place ? native[place - 1].id : "";
+            native.insert(native.begin() + place, change.record);
+        }
+        require(changes.change_records({change}), "a change of the source is valid");
+        require(whole.replace_records(native), "the conversation after it is valid");
+        if (!draw(3)) {
+            page(changes, seen_changes, cursor_changes);
+            page(whole, seen_whole, cursor_whole);
+        }
     }
-    require(resync_required, "coalesced partial projections must stop before growing beyond the retained-state bound");
-    require(channel.submit(context, text_request(std::string(32, 'b'), "Continue.")).disposition ==
-        addon::Session_chat_disposition::UNAVAILABLE && dispatched == 0,
-        "a stream requiring resync cannot dispatch new human input");
+    while (seen_changes != native || seen_whole != native) {
+        page(changes, seen_changes, cursor_changes);
+        page(whole, seen_whole, cursor_whole);
+    }
+}
+
+void a_conversation_of_any_length_arrives()
+{
+    Context context;
+    addon::Session_chat_channel channel(stream);
+    std::vector<Record> native{record("long", std::string(12 * 1024 * 1024, 'x'))};
+    for (unsigned row = 0; row != 20000; ++row) {
+        native.push_back(record("row-" + std::to_string(row), "A short sentence."));
+    }
+    require(channel.replace_records(native), "a long conversation is valid");
+    std::vector<Record> seen;
+    const auto cursor = drain(channel, context, seen);
+    require(seen == native, "a long conversation arrives whole");
+    native.back().text += " And its end.";
+    ++native.back().revision;
+    require(channel.replace_records(native), "a long conversation goes on");
+    drain(channel, context, seen, cursor);
+    require(seen == native, "what comes after a long conversation arrives");
 }
 
 void native_events_and_cancellation()
@@ -695,6 +771,31 @@ void rich_requests_resources_and_actions()
         "reset preserves the old action's exact retained outcome");
 }
 
+void an_answer_can_be_ended()
+{
+    Context context;
+    unsigned ended = 0;
+    addon::Session_chat_channel::Handlers handlers;
+    handlers.interrupt = [&](addon::Invocation_context&, const addon::Session_chat_interrupt_request&) {
+        ++ended;
+        return addon::Session_chat_mutation_result{addon::Session_chat_disposition::ACCEPTED, {}, {}};
+    };
+    addon::Session_chat_channel channel(stream, std::move(handlers));
+    channel.set_input_available(false, "native_turn_busy");
+    const addon::Session_chat_interrupt_request request{stream, std::string(32, 'b')};
+    const auto carried = addon::decode_session_chat_interrupt_request(
+        addon::encode_session_chat_interrupt_request(request), nullptr);
+    require(carried && carried->stream_id == request.stream_id && carried->operation_id == request.operation_id,
+        "an interruption names its stream and its operation");
+    for (unsigned times = 0; times < 2; ++times) {
+        require(channel.interrupt(context, request).disposition == addon::Session_chat_disposition::ACCEPTED && ended == 1,
+            "an answer can be ended while the program takes no message, and a repeated request does not end the next one");
+    }
+    addon::Session_chat_channel without(stream);
+    require(without.interrupt(context, request).disposition == addon::Session_chat_disposition::UNAVAILABLE,
+        "a program without a way to end an answer goes on");
+}
+
 void history_completion_and_resource_lifetime()
 {
     Context context;
@@ -725,6 +826,17 @@ void history_completion_and_resource_lifetime()
     channel.reset();
     release.set_value();
     require(!reading.get().available, "resource reply cannot outlive the authority that admitted its read");
+}
+
+// A long conversation can have many screenshots.
+void a_conversation_has_any_number_of_attachments()
+{
+    addon::Session_chat_channel channel(stream);
+    const auto reader = [](addon::Invocation_context&, std::uint64_t, std::uint32_t) { return std::optional<std::string>(); };
+    for (unsigned number = 0; number != 1000; ++number) {
+        require(channel.add_resource({"picture-" + std::to_string(number), "one", "image/png",
+            addon::k_max_session_chat_resource_bytes}, reader), "earlier attachments ended a view");
+    }
 }
 
 void idle_window()
@@ -758,12 +870,15 @@ int main(int argc, char** argv)
             pagination_and_reconciliation();
             coalescing_preserves_unacknowledged_page();
             a_block_that_returned_between_two_pages_arrives();
-            coalesced_revisions_cannot_exceed_the_exposed_state_bound();
+            a_reader_follows_every_kind_of_change();
+            a_conversation_of_any_length_arrives();
             native_events_and_cancellation();
             submission_admission();
             conflicting_response_retry_preserves_original_claim();
             rich_requests_resources_and_actions();
+            an_answer_can_be_ended();
             history_completion_and_resource_lifetime();
+            a_conversation_has_any_number_of_attachments();
         }
         std::cout << "PASS session-chat contract/channel" << std::endl;
         return 0;

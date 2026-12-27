@@ -681,8 +681,8 @@ private:
                 return;
             }
             m_stdin_head_offset += written.bytes;
-            m_stdin_queue_bytes -= written.bytes;
             if (m_stdin_head_offset == head.bytes.size()) {
+                m_stdin_queue_bytes -= sdk::frame_queue_charge(head.bytes.size());
                 if (head.idle_shutdown) {
                     send_link(link::Message_type::IDLE_SHUTDOWN, "");
                 }
@@ -750,8 +750,9 @@ private:
         if (m_protocol_stopped || !m_stdin.valid()) {
             return;
         }
-        const std::size_t bytes = in_frame.size() + 1;
-        if (m_stdin_queue_bytes + bytes > m_request.max_stdin_queue_bytes) {
+        const std::size_t   bytes  = in_frame.size() + 1;
+        const std::uint64_t charge = sdk::frame_queue_charge(bytes);
+        if (m_stdin_queue_bytes + charge > m_request.max_stdin_queue_bytes) {
             stop_protocol_io();
             send_link(link::Message_type::VIOLATION, violation_json(reason::k_stdin_queue_overflow));
             return;
@@ -761,7 +762,7 @@ private:
         line.insert(line.end(), in_frame.begin(), in_frame.end());
         line.push_back('\n');
         m_stdin_queue.push_back({std::move(line), idle_shutdown});
-        m_stdin_queue_bytes += bytes;
+        m_stdin_queue_bytes += charge;
         write_stdin();   // the pipe usually has room; otherwise the wait loop resumes it
     }
 
@@ -783,14 +784,15 @@ private:
             return;
         }
         std::vector<std::uint8_t> bytes = link::encode_frame(in_type, in_payload);
-        if (m_link_queue_bytes + bytes.size() > k_max_outgoing_link_bytes) {
+        const std::uint64_t charge = sdk::frame_queue_charge(bytes.size());
+        if (m_link_queue_bytes + charge > k_max_outgoing_link_bytes) {
             log_line("bounded supervisor-link output queue overflow; closing link");
             m_link.close();
             m_link_queue.clear();
             m_link_queue_bytes = 0;
             return;
         }
-        m_link_queue_bytes += bytes.size();
+        m_link_queue_bytes += charge;
         m_link_queue.push_back(Pending_link{std::move(bytes), 0, 0});
         write_link();
     }
@@ -836,9 +838,9 @@ private:
                 m_link_queue_bytes = 0;
                 return false;
             }
-            head.offset       += written.bytes;
-            m_link_queue_bytes -= written.bytes;
+            head.offset += written.bytes;
             if (head.offset == head.bytes.size()) {
+                m_link_queue_bytes -= sdk::frame_queue_charge(head.bytes.size());
                 m_link_queue.pop_front();
             }
         }

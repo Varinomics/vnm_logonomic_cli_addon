@@ -598,6 +598,17 @@ Json_value encode_adapter_message(const Adapter_message& message)
     return object;
 }
 
+Json_parse_limits json_parse_limits(const Protocol_limits& agreed)
+{
+    Json_parse_limits result;
+    result.max_bytes = agreed.max_frame_bytes;
+    result.max_depth = (std::size_t)agreed.max_json_depth;
+    if (agreed.max_frame_bytes > limits::k_max_frame_bytes) {
+        result.max_string_bytes = agreed.max_frame_bytes;
+    }
+    return result;
+}
+
 std::optional<Host_message> decode_host_message(
     std::string_view         frame,
     const Json_parse_limits& parse_limits,
@@ -766,6 +777,15 @@ Protocol_limits Session_tracker::effective_limits() const
     if (adapter.max_in_flight_requests)          { effective.max_in_flight_requests          = std::min(effective.max_in_flight_requests,          *adapter.max_in_flight_requests); }
     if (adapter.max_progress_frames_per_request) { effective.max_progress_frames_per_request = std::min(effective.max_progress_frames_per_request, *adapter.max_progress_frames_per_request); }
     return effective;
+}
+
+Protocol_limits Session_tracker::request_limits() const
+{
+    Protocol_limits request = effective_limits();
+    if (!m_adapter_hello.has_value() || !m_adapter_hello->limits.max_frame_bytes) {
+        request.max_frame_bytes = std::min(request.max_frame_bytes, limits::k_max_frame_bytes);
+    }
+    return request;
 }
 
 bool Session_tracker::is_live(std::string_view request_id) const

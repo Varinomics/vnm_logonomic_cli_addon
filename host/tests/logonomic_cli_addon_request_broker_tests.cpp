@@ -147,6 +147,17 @@ bool exercise(const QStringList& arguments)
     ok &= check(wait_until([&]() { return results.contains("after-retirement"); }, sdk::limits::k_default_invoke_deadline_ms),
         "The healthy generation did not answer after the other generation retired.");
     ok &= check_result("after-retirement", Status::SUCCESS, Completion::ADAPTER_RESULT);
+    // Longer than the queues of the link and of the adapter's input hold.
+    const QJsonObject long_text{{QStringLiteral("text"),
+        QString((qsizetype)(2 * sdk::limits::k_max_stdin_queue_bytes), QChar(u't'))}};
+    invoke(healthy, {"long", probe, echo, long_text, 30000});
+    invoke(healthy, {"behind-long", probe, echo, marker, 30000});
+    ok &= check(wait_until([&]() { return results.contains("long") && results.contains("behind-long"); }, 30000),
+        "A long message or the one behind it got no answer.");
+    ok &= check_result("long",        Status::SUCCESS, Completion::ADAPTER_RESULT);
+    ok &= check_result("behind-long", Status::SUCCESS, Completion::ADAPTER_RESULT);
+    ok &= check(results.value("long").payload == long_text && results.value("behind-long").payload == marker,
+        "A long message or the one behind it came back changed.");
     int shutdown_results = 0;
     const auto release_on_shutdown = [&](const host::Broker_result& result) {
         ok &= check(result.status == Status::GENERATION_RETIRED &&

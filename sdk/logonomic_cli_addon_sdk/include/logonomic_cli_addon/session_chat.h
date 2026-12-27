@@ -22,6 +22,7 @@ inline constexpr const char* k_session_chat_submit_operation = "submit";
 inline constexpr const char* k_session_chat_respond_operation = "respond";
 inline constexpr const char* k_session_chat_read_resource_operation = "read_resource";
 inline constexpr const char* k_session_chat_app_action_operation = "app_action";
+inline constexpr const char* k_session_chat_interrupt_operation = "interrupt";
 inline constexpr std::size_t k_max_session_chat_binding_bytes = 16384;
 inline constexpr std::size_t k_max_session_chat_identity_bytes = 256;
 inline constexpr std::size_t k_max_session_chat_cursor_bytes = 256;
@@ -29,17 +30,12 @@ inline constexpr std::size_t k_max_session_chat_role_bytes = 64;
 inline constexpr std::size_t k_max_session_chat_label_bytes = 1024;
 inline constexpr std::size_t k_max_session_chat_text_chunk_bytes = 16384;
 inline constexpr std::size_t k_max_session_chat_data_bytes = 16384;
-inline constexpr std::size_t k_max_session_chat_submit_bytes = 49152;
-inline constexpr std::size_t k_max_session_chat_note_bytes = 16384;
 inline constexpr std::size_t k_max_session_chat_batch_bytes = 98304;
 inline constexpr std::size_t k_max_session_chat_resource_chunk_bytes = 32768;
 inline constexpr std::size_t k_max_session_chat_resource_bytes = 64 * 1024 * 1024;
-inline constexpr std::size_t k_max_session_chat_resources = 256;
 inline constexpr std::size_t k_max_session_chat_changes = 16;
 inline constexpr std::size_t k_max_session_chat_mutations = 1024;
-inline constexpr std::size_t k_max_session_chat_pending_requests = 128;
 inline constexpr std::size_t k_max_session_chat_candidates = 32;
-inline constexpr std::size_t k_max_session_chat_inputs = 32;
 inline constexpr std::uint64_t k_max_session_chat_revision = 9007199254740991;
 inline constexpr int k_session_chat_window_ms = 60000;
 inline constexpr int k_session_chat_deadline_ms = 65000;
@@ -246,7 +242,7 @@ struct Session_chat_submit_request
     std::string operation_id;
     std::vector<Session_chat_input> inputs;
     /// The host's words for the model beside the inputs; empty: none. Present
-    /// only while session-chat-note@1 is live.
+    /// only while session-chat-note@2 is live.
     std::string note;
 };
 
@@ -274,6 +270,13 @@ struct Session_chat_app_action_request
     std::string resource_version;
     std::string name;
     Json_value arguments = Json_value::object();
+};
+
+/// Only while session-chat-interrupt@1 is live.
+struct Session_chat_interrupt_request
+{
+    std::string stream_id;
+    std::string operation_id;
 };
 
 enum class Session_chat_disposition { ACCEPTED, REJECTED, UNAVAILABLE, UNCERTAIN };
@@ -373,6 +376,9 @@ std::optional<Session_chat_respond_request> decode_session_chat_respond_request(
     const Json_value& payload, Contract_failure* out_failure);
 Json_value encode_session_chat_app_action_request(const Session_chat_app_action_request& value);
 std::optional<Session_chat_app_action_request> decode_session_chat_app_action_request(
+    const Json_value& payload, Contract_failure* out_failure);
+Json_value encode_session_chat_interrupt_request(const Session_chat_interrupt_request& value);
+std::optional<Session_chat_interrupt_request> decode_session_chat_interrupt_request(
     const Json_value& payload, Contract_failure* out_failure);
 Json_value encode_session_chat_mutation_result(const Session_chat_mutation_result& value);
 std::optional<Session_chat_mutation_result> decode_session_chat_mutation_result(

@@ -23,7 +23,12 @@ inline constexpr std::uint64_t k_max_sidecar_bytes             = 256u * 1024u;
 inline constexpr std::size_t   k_max_sidecars_per_package      = 64;
 
 // Protocol limits (frames, JSON, requests).
+// What every peer reads, and all that may be sent to one that names no frame
+// size of its own. The bound on one string belongs to this size.
 inline constexpr std::uint64_t k_max_frame_bytes                   = 4u * 1024u * 1024u;
+// The largest frame the host can name: its link writes a length into 32 bits.
+// Bytes are held as they arrive, so naming it reserves nothing.
+inline constexpr std::uint64_t k_max_negotiated_frame_bytes        = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::size_t   k_max_json_depth                    = 32;
 inline constexpr std::size_t   k_max_json_members                  = 1024;
 inline constexpr std::uint64_t k_max_json_string_bytes             = 1024u * 1024u;
@@ -110,7 +115,6 @@ inline constexpr std::size_t   k_max_discovery_candidates          = 16;
 inline constexpr std::size_t   k_max_script_body_bytes             = 4096;
 inline constexpr std::size_t   k_max_environment_text_bytes        = 4096;
 inline constexpr std::size_t   k_max_working_directory_bytes       = 4096;
-inline constexpr std::size_t   k_max_title_instruction_bytes       = 4096;
 inline constexpr std::size_t   k_max_initial_prompt_text_bytes     = 1024;   // interactive-initial-prompt@1
 inline constexpr std::uint64_t k_max_evidence_bytes                = 2048;   // canonical JSON of `evidence`
 inline constexpr std::size_t   k_max_launch_patch_entries          = 64;     // `set` and `unset` each

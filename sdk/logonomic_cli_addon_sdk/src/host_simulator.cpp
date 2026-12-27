@@ -260,6 +260,7 @@ struct Host_simulator::Impl
     std::optional<Session_tracker>             tracker;
     Stderr_ring                                stderr_ring;
     Json_parse_limits                          parse_limits;
+    Json_parse_limits                          request_parse_limits;
     std::map<std::string, Pending_request>     pending;
     std::map<std::string, Host_outcome>        outcomes;
     std::map<std::string, Progress_observation> progress;
@@ -296,12 +297,13 @@ struct Host_simulator::Impl
         if (recorder != nullptr) {
             recorder->record_host_frame(object);
         }
-        if (stdin_queue_bytes + frame.size() > limits::k_max_stdin_queue_bytes) {
+        const std::uint64_t charge = frame_queue_charge(frame.size());
+        if (stdin_queue_bytes + charge > limits::k_max_stdin_queue_bytes) {
             event("violation", reason::k_stdin_queue_overflow);
             retire(reason::k_stdin_queue_overflow, "the bounded adapter-stdin queue is full");
             return false;
         }
-        stdin_queue_bytes += frame.size();
+        stdin_queue_bytes += charge;
         stdin_queue.push_back(std::move(frame));
         flush_stdin();
         return true;
@@ -325,8 +327,8 @@ struct Host_simulator::Impl
                 return;
             }
             stdin_head_offset += written.bytes;
-            stdin_queue_bytes -= written.bytes;
             if (stdin_head_offset == head.size()) {
+                stdin_queue_bytes -= frame_queue_charge(head.size());
                 stdin_queue.pop_front();
                 stdin_head_offset = 0;
             }
@@ -456,8 +458,8 @@ struct Host_simulator::Impl
         if (std::get_if<Adapter_hello>(&*message) != nullptr) {
             const Protocol_limits effective = tracker->effective_limits();
             decoder.set_max_frame_bytes(effective.max_frame_bytes);
-            parse_limits.max_bytes = effective.max_frame_bytes;
-            parse_limits.max_depth = (std::size_t)effective.max_json_depth;
+            parse_limits         = json_parse_limits(effective);
+            request_parse_limits = json_parse_limits(tracker->request_limits());
         }
     }
 
@@ -778,8 +780,7 @@ bool Host_simulator::start(Contract_failure* out_failure)
     hello.host_version              = impl.options.host_version;
     impl.tracker.emplace(hello);
     impl.decoder      = Frame_decoder(impl.options.limits.max_frame_bytes);
-    impl.parse_limits.max_bytes = impl.options.limits.max_frame_bytes;
-    impl.parse_limits.max_depth = (std::size_t)impl.options.limits.max_json_depth;
+    impl.parse_limits = json_parse_limits(impl.options.limits);
     impl.state = Simulator_state::READY;   // protocol state; ready() below decides the public state
     if (!impl.send(Host_message(hello))) {
         impl.retire(reason::k_adapter_exited, "cannot write hello");
@@ -881,7 +882,7 @@ std::string Host_simulator::invoke(
 
     const Json_value object = encode_host_message(Host_message(request));
     std::string frame;
-    if (auto refusal = encode_request_frame(object, impl.parse_limits, frame)) {
+    if (auto refusal = encode_request_frame(object, impl.request_parse_limits, frame)) {
         impl.event("payload_too_large", refusal->bound);
         return impl.local_outcome(Host_status::FAILED, reason::k_payload_too_large, std::move(refusal->detail));
     }

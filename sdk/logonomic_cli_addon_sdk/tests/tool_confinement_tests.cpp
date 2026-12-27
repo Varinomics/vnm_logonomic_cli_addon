@@ -21,7 +21,7 @@ std::string absolute_path(const std::string& name)
 
 addon::Tool_confinement_request confinement()
 {
-    return {absolute_path("assistant"), absolute_path("conversation"),
+    return {absolute_path("assistant"), absolute_path("conversation"), absolute_path("run"), true,
         {"workshop", {absolute_path("control_mcp")}, {"find_parts", "propose_order"}}};
 }
 
@@ -54,7 +54,7 @@ addon::Launch_patch answering_patch(bool enforced, std::string reason)
 
 bool test_tool_confinement_contracts()
 {
-    // Oracle: docs/tool_confinement_1.md.
+    // Oracle: docs/tool_confinement_2.md.
     bool ok = true;
     const char* id = __func__;
     addon::Contract_failure failure;
@@ -63,13 +63,16 @@ bool test_tool_confinement_contracts()
     const auto payload = addon::encode_prepare_request(request);
     const auto decoded = addon::decode_prepare_request(payload, &failure);
     ok &= check(decoded && decoded->tool_confinement &&
+        decoded->tool_confinement->run_directory == absolute_path("run") &&
+        decoded->tool_confinement->continue_conversation &&
         addon::encode_tool_confinement_request(*decoded->tool_confinement) ==
             addon::encode_tool_confinement_request(*request.tool_confinement), id,
-        "a request carries the server and the tools unchanged");
+        "a request to continue carries the run directory, conversation, server and tools unchanged");
 
     const std::pair<const char*, std::function<void(addon::Tool_confinement_request&)>> defects[] = {
         {"a relative directory",     [](auto& value) { value.private_directory = "assistant"; }},
         {"no place for a conversation", [](auto& value) { value.conversation_directory.clear(); }},
+        {"no place for the run",     [](auto& value) { value.run_directory.clear(); }},
         {"a relative server",        [](auto& value) { value.server.command = {"control_mcp"}; }},
         {"no tool",                  [](auto& value) { value.server.tools.clear(); }},
         {"a repeated tool",          [](auto& value) { value.server.tools = {"a", "a"}; }},
@@ -81,22 +84,39 @@ bool test_tool_confinement_contracts()
         ok &= check(!addon::decode_prepare_request(addon::encode_prepare_request(damaged), &failure) &&
             failure.reason_code == addon::reason::k_frame_violation, id, std::string("rejects ") + name);
     }
-    auto later = payload;
-    later.find(addon::k_tool_confinement_member)->set("version", addon::Json_value(2));
-    ok &= check(!addon::decode_prepare_request(later, &failure), id,
-        "a record version the package cannot read is no launch without confinement");
-
-    const auto discover = [&](bool confined, int version = 1) {
-        auto search = addon::encode_discover_request(
+    auto silent_about_it = payload;
+    auto unsaid = addon::Json_value::object();
+    for (const auto& [name, value] : payload.find(addon::k_tool_confinement_member)->as_object()) {
+        if (name != "continue_conversation") unsaid.set(name, value);
+    }
+    silent_about_it.set(addon::k_tool_confinement_member, unsaid);
+    ok &= check(!addon::decode_prepare_request(silent_about_it, &failure), id,
+        "a host says whether an earlier conversation goes on");
+    const auto discover = [](bool confined) {
+        return addon::encode_discover_request(
             addon::Json_value::object(), absolute_path("home"), addon::host_platform_id(), confined);
-        if (confined) {
-            search.find(addon::k_tool_confinement_member)->set("version", addon::Json_value(version));
-        }
-        return addon::decode_discover_request(search, &failure);
     };
-    ok &= check(discover(true)   && discover(true)->confined,   id, "a search for a program to confine says so");
-    ok &= check(discover(false)  && !discover(false)->confined, id, "any other search does not");
-    ok &= check(!discover(true, 2), id, "a search the package cannot read is not taken for any other");
+    const auto search   = discover(true);
+    const auto confined = addon::decode_discover_request(search, &failure);
+    const auto ordinary = addon::decode_discover_request(discover(false), &failure);
+    ok &= check(confined && confined->confined,  id, "a search for a program to confine says so");
+    ok &= check(ordinary && !ordinary->confined, id, "any other search does not");
+
+    auto other_search  = search;
+    auto other_request = payload;
+    auto other_reply   = addon::encode_launch_patch(answering_patch(true, ""));
+    for (auto* message : {&other_search, &other_request, &other_reply}) {
+        auto* record = message->find(addon::k_tool_confinement_member);
+        const auto* version = record ? record->find("version") : nullptr;
+        ok &= check(version && *version == addon::Json_value(2), id, "the agreed confinement version is on the wire");
+        if (record) record->set("version", addon::Json_value(3));
+    }
+    ok &= check(!addon::decode_discover_request(other_search, &failure), id,
+        "discovery rejects an unknown confinement version");
+    ok &= check(!addon::decode_prepare_request(other_request, &failure), id,
+        "preparation rejects an unknown confinement version");
+    ok &= check(!addon::decode_launch_patch(other_reply, &failure), id,
+        "the host rejects an acknowledgment with an unknown confinement version");
 
     const auto answer = [&](const addon::Launch_patch& patch) -> std::string {
         const auto read = addon::decode_launch_patch(addon::encode_launch_patch(patch), &failure);

@@ -44,6 +44,8 @@ namespace fs     = std::filesystem;
 // Regression fixture from the manager's complete production title instruction.
 // The desktop integration test exercises the actual producer; the standalone
 // SDK must also admit these bytes without depending on the desktop or Qt.
+// Longer than what a command line or an environment variable of Windows holds.
+constexpr std::size_t k_long_instruction_bytes = 40000;
 constexpr std::string_view k_production_title_instruction =
     "For this first substantive task, invoke the executable path in "
     "LOGONOMIC_VNMCTL_PATH once with arguments `set-title` and a "
@@ -265,20 +267,10 @@ bool test_launcher_capability_contracts()
         SDK_CHECK(!addon::decode_prepare_request(malformed, &failure, 3),
             "the effective environment record has a closed member set");
     }
-    for (const std::size_t size : {
-            limits::k_max_title_instruction_bytes - 1,
-            limits::k_max_title_instruction_bytes})
-    {
-        prepare.title_instruction = std::string(size, 't');
-        const auto decoded = addon::decode_prepare_request(
-            addon::encode_prepare_request(prepare), &failure);
-        SDK_CHECK(decoded.has_value() && decoded->title_instruction == prepare.title_instruction,
-            "prepare must preserve title instructions below and at the byte bound");
-    }
-    prepare.title_instruction.push_back('t');
-    SDK_CHECK(!addon::decode_prepare_request(addon::encode_prepare_request(prepare), &failure).has_value() &&
-        failure.reason_code == addon::reason::k_payload_too_large,
-        "prepare must reject a title instruction one byte above the bound");
+    prepare.title_instruction = std::string(k_long_instruction_bytes, 't');
+    const auto long_prepare = addon::decode_prepare_request(addon::encode_prepare_request(prepare), &failure);
+    SDK_CHECK(long_prepare && long_prepare->title_instruction == prepare.title_instruction,
+        "prepare must preserve a long title instruction");
     prepare.title_instruction = k_production_title_instruction;
     prepare.working_directory = invalid_utf8;
     SDK_CHECK(!addon::decode_prepare_request(addon::encode_prepare_request(prepare), &failure).has_value(),
@@ -1351,10 +1343,6 @@ bool test_session_contracts()
         return rejection_of(
             addon::decode_delegated_prepare_result(addon::encode_delegated_prepare_result(result), &failure), failure);
     };
-    const auto resume_request_rejection = [&failure](const addon::Resume_prepare_request& request) {
-        return rejection_of(
-            addon::decode_resume_prepare_request(addon::encode_resume_prepare_request(request), &failure), failure);
-    };
     const auto resume_record_rejection = [&failure](const addon::Json_value& record) {
         return rejection_of(addon::decode_resume_record(addon::encode_resume_record(record), &failure), failure);
     };
@@ -1918,19 +1906,11 @@ bool test_session_contracts()
     large_record.set("blob", addon::Json_value(std::string(limits::k_max_resume_record_bytes - 10, 'b')));
     SDK_CHECK(resume_record_rejection(large_record) == addon::reason::k_payload_too_large,
         "a resume record one byte above the bound is payload_too_large");
-    for (const std::size_t size : {
-            limits::k_max_title_instruction_bytes - 1,
-            limits::k_max_title_instruction_bytes})
-    {
-        resume.title_instruction = std::string(size, 't');
-        const auto decoded = addon::decode_resume_prepare_request(
-            addon::encode_resume_prepare_request(resume), &failure);
-        SDK_CHECK(decoded.has_value() && decoded->title_instruction == resume.title_instruction,
-            "prepare_resume must preserve title instructions below and at the byte bound");
-    }
-    resume.title_instruction.push_back('t');
-    SDK_CHECK(resume_request_rejection(resume) == addon::reason::k_payload_too_large,
-        "a title instruction above its bound is payload_too_large");
+    resume.title_instruction = std::string(k_long_instruction_bytes, 't');
+    const auto long_resume = addon::decode_resume_prepare_request(
+        addon::encode_resume_prepare_request(resume), &failure);
+    SDK_CHECK(long_resume && long_resume->title_instruction == resume.title_instruction,
+        "prepare_resume must preserve a long title instruction");
 
     addon::Resume_prepare_result resume_result;
     resume_result.process                        = resume_process;

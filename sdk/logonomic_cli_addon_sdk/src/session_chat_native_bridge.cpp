@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -30,7 +31,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Json = Json_value;
-constexpr std::size_t k_native_frame_bytes = 16 * 1024 * 1024;
 constexpr auto k_native_deadline = std::chrono::seconds(60);
 
 std::optional<std::filesystem::path> registration_path(
@@ -59,11 +59,12 @@ bool flag(const Json& value, const char* name)
     return member && member->is_boolean() && member->as_boolean();
 }
 
+// What the provider's own endpoint sends is as long as its conversation.
 std::optional<Json> parse(std::string_view bytes)
 {
     Json_parse_limits limits;
-    limits.max_bytes = k_native_frame_bytes;
-    limits.max_string_bytes = k_native_frame_bytes;
+    limits.max_bytes        = bytes.size();
+    limits.max_string_bytes = bytes.size();
     return parse_json(bytes, limits, nullptr);
 }
 
@@ -205,8 +206,8 @@ bool send(Socket& socket, const std::string& bytes, Clock::time_point deadline,
                 &dispatched
             ]()
             {
-                const auto count = ::send(socket.get(), bytes.data() + offset,
-                    static_cast<int>(bytes.size() - offset), flags);
+                const auto part  = std::min<std::size_t>(bytes.size() - offset, std::numeric_limits<int>::max());
+                const auto count = ::send(socket.get(), bytes.data() + offset, static_cast<int>(part), flags);
                 if (count <= 0) {
                     return false;
                 }
@@ -233,8 +234,8 @@ bool send(Socket& socket, const std::string& bytes, Clock::time_point deadline,
 std::optional<Json> receive(Socket& socket, std::string& pending, Clock::time_point deadline,
     const std::function<bool()>& cancelled)
 {
-    for (;;) {
-        const auto newline = pending.find('\n');
+    for (std::size_t searched = 0;;) {
+        const auto newline = pending.find('\n', searched);
         if (newline != std::string::npos) {
             const auto result = parse(std::string_view(pending).substr(0, newline));
             pending.erase(0, newline + 1);
@@ -243,7 +244,10 @@ std::optional<Json> receive(Socket& socket, std::string& pending, Clock::time_po
         if (!ready(socket.get(), false, deadline, cancelled)) return {};
         char buffer[8192];
         const auto count = recv(socket.get(), buffer, sizeof(buffer), 0);
-        if (count <= 0 || pending.size() + static_cast<std::size_t>(count) > k_native_frame_bytes) return {};
+        if (count <= 0) {
+            return {};
+        }
+        searched = pending.size();
         pending.append(buffer, static_cast<std::size_t>(count));
     }
 }
@@ -318,7 +322,7 @@ Exchange exchange(const Endpoint& endpoint, const char* operation, Json payload,
     };
     if (!connect(socket, endpoint.port, deadline, cancelled)) return result;
     const auto bytes = serialize_json(native_request(endpoint, operation, std::move(payload))) + '\n';
-    if (bytes.size() > k_native_frame_bytes || !send(socket, bytes, deadline, cancelled, result.dispatched, authority)) return result;
+    if (!send(socket, bytes, deadline, cancelled, result.dispatched, authority)) return result;
     std::string pending;
     result.response = receive(socket, pending, deadline, cancelled);
     return result;
@@ -360,7 +364,6 @@ struct Stream : std::enable_shared_from_this<Stream>
     std::string buffered;
     std::mutex lifecycle;
     std::mutex mutex;
-    std::vector<Session_chat_record> records;
     std::map<std::string, Session_chat_pending_request> requests;
     std::map<std::string, Session_chat_resource> resources;
     std::uint64_t sequence = 0;
@@ -390,7 +393,9 @@ struct Stream : std::enable_shared_from_this<Stream>
     {
         const auto* added = value.find("resources");
         if (!added) return true;
-        if (!added->is_array() || added->as_array().size() > k_max_session_chat_retained_records) return false;
+        if (!added->is_array()) {
+            return false;
+        }
         for (const auto& entry : added->as_array()) {
             const auto resource = decode_session_chat_resource(entry, nullptr);
             if (!resource) return false;
@@ -453,7 +458,10 @@ struct Stream : std::enable_shared_from_this<Stream>
         const auto* state = value.find("state");
         if (!value.is_object() || !next_sequence || !next_sequence->is_integer() ||
             next_sequence->as_integer() <= 0 || static_cast<std::uint64_t>(next_sequence->as_integer()) != sequence + 1 ||
-            !changes || !changes->is_array() || changes->as_array().size() > k_max_session_chat_retained_records) return false;
+            !changes || !changes->is_array())
+        {
+            return false;
+        }
         if (const auto reason = text(value, "unavailable"); !reason.empty()) {
             ++generation;
             stopped = true;
@@ -467,20 +475,22 @@ struct Stream : std::enable_shared_from_this<Stream>
         if (flag(value, "reset")) {
             ++generation;
             channel->reset();
-            records.clear(); requests.clear(); resources.clear();
+            requests.clear(); resources.clear();
         }
         if (!register_resources(value)) return false;
+        std::vector<Session_chat_change> record_changes;
         std::vector<Session_chat_change> request_changes;
         for (auto entry : changes->as_array()) {
             // Native ingress may carry a complete text block. The public codec
-            // still accepts only bounded chunks; the channel performs that
-            // chunking after this finite native snapshot has been materialized.
+            // still accepts only bounded chunks, which the channel makes.
             std::string complete_text;
             bool complete = false;
             if (text(entry, "kind") == "upsert") {
                 auto* record = entry.find("record");
                 const auto* body = record ? record->find("text") : nullptr;
-                if (!body || !body->is_string() || body->as_string().size() > k_max_session_chat_retained_bytes) return false;
+                if (!body || !body->is_string()) {
+                    return false;
+                }
                 complete_text = body->as_string();
                 record->set("text", Json(""));
                 complete = true;
@@ -491,27 +501,10 @@ struct Stream : std::enable_shared_from_this<Stream>
             if (change->kind == Session_chat_change_kind::REQUEST_UPSERT ||
                 change->kind == Session_chat_change_kind::REQUEST_REMOVE) {
                 request_changes.push_back(std::move(*change));
-                continue;
             }
-            const auto id = change->kind == Session_chat_change_kind::UPSERT ? change->record.id : change->id;
-            auto found = std::find_if(records.begin(), records.end(), [&](const auto& record) { return record.id == id; });
-            if (change->kind == Session_chat_change_kind::APPEND_TEXT) {
-                if (found == records.end() || change->revision <= found->revision ||
-                    found->text.size() + change->text.size() > k_max_session_chat_retained_bytes) return false;
-                found->text += change->text;
-                found->revision = change->revision;
-                continue;
+            else {
+                record_changes.push_back(std::move(*change));
             }
-            if (found != records.end()) records.erase(found);
-            if (change->kind == Session_chat_change_kind::REMOVE) continue;
-            auto after = records.begin();
-            if (!change->after_id.empty()) {
-                after = std::find_if(records.begin(), records.end(), [&](const auto& record) { return record.id == change->after_id; });
-                if (after == records.end()) return false;
-                ++after;
-            }
-            records.insert(after, std::move(change->record));
-            if (records.size() > k_max_session_chat_retained_records) return false;
         }
         std::optional<Session_chat_batch> decoded;
         if (state) {
@@ -529,7 +522,9 @@ struct Stream : std::enable_shared_from_this<Stream>
             // the last answer and of the conversation.
             if (!decoded->input_available) channel->set_input_available(false, decoded->input_reason);
         }
-        if (!channel->replace_records(records)) return false;
+        if (!channel->change_records(std::move(record_changes))) {
+            return false;
+        }
         const auto publish_requests = [&] {
             std::vector<Session_chat_pending_request> pending;
             for (const auto& [id, request] : requests) pending.push_back(request);
@@ -756,6 +751,10 @@ void Session_chat_native_bridge::handle(Invocation_context& context)
                 const auto stream = weak.lock();
                 return stream ? stream->mutate(context, "chat-app-action", encode_session_chat_app_action_request(request)) : unavailable("session_chat_closed");
             };
+            handlers.interrupt = [weak](auto& context, const auto& request) {
+                const auto stream = weak.lock();
+                return stream ? stream->mutate(context, "chat-interrupt", encode_session_chat_interrupt_request(request)) : unavailable("session_chat_closed");
+            };
             stream->channel = std::make_shared<Session_chat_channel>(request->subscription_id, std::move(handlers));
             m_impl->streams.emplace(request->subscription_id, stream);
         }
@@ -790,8 +789,8 @@ void Session_chat_native_bridge::handle(Invocation_context& context)
             context.succeed(encode_session_chat_batch(*result));
         }
         else {
-            // Observation can exhaust its intermediate projection while every
-            // native snapshot is valid. The channel already fences first writes;
+            // Observation can meet a request that no page can carry although
+            // the source's frame is valid. The channel already fences first writes;
             // end the watch as well without treating invocation cancellation or
             // an invalid cursor as retirement of the selected conversation.
             if (const auto reason = stream->channel->unavailable_reason()) {
@@ -834,6 +833,18 @@ void Session_chat_native_bridge::handle(Invocation_context& context)
         if (stream && stream->opened) {
             auto admitted = stream->admission(context);
             result = stream->channel->app_action(admitted, *request);
+        }
+        context.succeed(encode_session_chat_mutation_result(result));
+        return;
+    }
+    if (call.operation == k_session_chat_interrupt_operation) {
+        const auto request = decode_session_chat_interrupt_request(call.payload, &failure);
+        if (!request) { failed(); return; }
+        const auto stream = m_impl->find(request->stream_id);
+        auto result = unavailable("session_chat_closed");
+        if (stream && stream->opened) {
+            auto admitted = stream->admission(context);
+            result = stream->channel->interrupt(admitted, *request);
         }
         context.succeed(encode_session_chat_mutation_result(result));
         return;

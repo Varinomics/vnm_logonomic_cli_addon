@@ -1881,6 +1881,42 @@ bool test_fixture_behavior_variants()
             addon::reason::k_stdin_queue_overflow), id, "queued requests fail with the same canonical reason");
     }
 
+    // One message above the queue bound is no backlog: it arrives, and so does
+    // the one behind it.
+    {
+        addon::Simulator_options options = options_for("");
+        options.limits.max_frame_bytes = addon::limits::k_max_negotiated_frame_bytes;
+        addon::Host_simulator session(options, nullptr);
+        SDK_CHECK(session.start(&failure), "large-frame fixture starts: " + failure.reason_code);
+        addon::Json_value large = addon::Json_value::object();
+        large.set("text", addon::Json_value(std::string(addon::limits::k_max_stdin_queue_bytes + 1, 't')));
+        addon::Json_value small = addon::Json_value::object();
+        small.set("text", addon::Json_value("behind it"));
+        const std::string first  = session.invoke(k_probe, "echo", large, 60000);
+        const std::string second = session.invoke(k_probe, "echo", small, 60000);
+        const std::optional<addon::Host_outcome> long_echo  = session.wait_outcome(first,  60000);
+        const std::optional<addon::Host_outcome> short_echo = session.wait_outcome(second, 60000);
+        ok &= check(outcome_is(long_echo, addon::Host_status::SUCCESS) && long_echo->payload == large, id,
+            "a message above the queue bound makes the round trip: " + describe(long_echo));
+        ok &= check(outcome_is(short_echo, addon::Host_status::SUCCESS) && short_echo->payload == small, id,
+            "the message behind it arrives: " + describe(short_echo));
+    }
+
+    // An adapter that names no frame size gets no more than every peer reads.
+    {
+        addon::Simulator_options options = options_for("-stdin-stall");
+        options.limits.max_frame_bytes = addon::limits::k_max_negotiated_frame_bytes;
+        addon::Host_simulator session(options, nullptr);
+        SDK_CHECK(session.start(&failure), "fixture without limits starts: " + failure.reason_code);
+        addon::Json_value payload = addon::Json_value::object();
+        payload.set("text", addon::Json_value(std::string(addon::limits::k_max_json_string_bytes + 1, 't')));
+        const std::string request = session.invoke(k_probe, "echo", std::move(payload), 1000);
+        ok &= check(
+            outcome_is(session.outcome(request), addon::Host_status::FAILED, addon::reason::k_payload_too_large) &&
+            session.state() == addon::Simulator_state::READY,
+            id, "a longer text is refused before transmission");
+    }
+
     // Crash and hang isolation.
     {
         addon::Host_simulator session(options_for("-crash-on-invoke"), nullptr);

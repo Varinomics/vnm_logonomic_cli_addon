@@ -43,7 +43,7 @@ sign-in state. See [account refresh](account_refresh_1.md) and quota
 with optional [cost](quota_cost_1.md) and [failure details](quota_failure_1.md).
 
 **Start, resume or export a conversation.** See [interactive initial prompts](interactive_initial_prompt_1.md),
-[confinement to an application's tools](tool_confinement_1.md),
+[confinement to an application's tools](tool_confinement_2.md),
 [resume preparation](interactive_resume_2.md), [availability inspection](interactive_resume_3.md),
 [content inspection](interactive_resume_4.md), [resume directories](resume_directory_2.md)
 and [startup observation](startup_observer_1.md). Conversation export covers
@@ -51,9 +51,10 @@ and [startup observation](startup_observer_1.md). Conversation export covers
 [recording its prepared source](conversation_export_2.md).
 [Live session chat](session_chat_2.md) exposes native rich conversation events,
 structured requests, bounded resources and provider-owned app actions for an
-explicitly selected live conversation. A [note of the host](session_chat_note_1.md)
+explicitly selected live conversation. A [note of the host](session_chat_note_2.md)
 can travel to the model with a person's message. A provider that takes messages
-while its program works can report [its activity](session_chat_activity_1.md).
+while its program works can report [its activity](session_chat_activity_1.md), and
+one whose program can [end an answer](session_chat_interrupt_1.md) lets the host do so.
 
 **Run structured or delegated tasks.** Read [structured sessions](structured_session_3.md),
 [text-only authoring](authoring_session_1.md),

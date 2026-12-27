@@ -641,6 +641,11 @@ struct Adapter_runtime::Impl
         answer.adapter_name             = options.adapter_name;
         answer.adapter_version          = options.adapter_version;
         answer.limits                   = options.limits;
+        // Always named: an adapter that names no frame size is one that reads
+        // no more than k_max_frame_bytes.
+        if (!answer.limits.max_frame_bytes) {
+            answer.limits.max_frame_bytes = limits::k_max_negotiated_frame_bytes;
+        }
         // A limit above the host's is not an announcement the host accepts.
         const auto clamp = [](std::optional<std::uint64_t>& value, std::uint64_t host_value) {
             if (value.has_value() && *value > host_value) {
@@ -661,8 +666,7 @@ struct Adapter_runtime::Impl
         if (answer.limits.max_json_depth)                  { effective_limits.max_json_depth                  = std::min(effective_limits.max_json_depth,                  *answer.limits.max_json_depth); }
         if (answer.limits.max_in_flight_requests)          { effective_limits.max_in_flight_requests          = std::min(effective_limits.max_in_flight_requests,          *answer.limits.max_in_flight_requests); }
         if (answer.limits.max_progress_frames_per_request) { effective_limits.max_progress_frames_per_request = std::min(effective_limits.max_progress_frames_per_request, *answer.limits.max_progress_frames_per_request); }
-        parse_limits.max_bytes = effective_limits.max_frame_bytes;
-        parse_limits.max_depth = (std::size_t)effective_limits.max_json_depth;
+        parse_limits = json_parse_limits(effective_limits);
 
         Capabilities_message capabilities;
         capabilities.capabilities = options.capabilities;
@@ -786,6 +790,7 @@ int Adapter_runtime::run()
                 if (!impl.handle_hello(*hello)) {
                     return k_exit_no_shared_generation;
                 }
+                decoder.set_max_frame_bytes(impl.effective_limits.max_frame_bytes);
                 continue;
             }
             if (!impl.host_hello.has_value()) {

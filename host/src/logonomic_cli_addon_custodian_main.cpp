@@ -27,6 +27,7 @@
 #include "logonomic_cli_addon_supervisor_link.h"
 #include "logonomic_cli_addon_supervisor_request_file.h"
 
+#include "logonomic_cli_addon/frame.h"
 #include "logonomic_cli_addon/ids.h"
 #include "logonomic_cli_addon/limits.h"
 #include "logonomic_cli_addon/package_source.h"
@@ -359,12 +360,12 @@ bool validate_start(const protocol::Start_request& in_start, Validated_start* ou
     }
 
     const protocol::Start_limits& start_limits = in_start.limits;
-    if (start_limits.max_frame_bytes > limits::k_max_frame_bytes ||
+    if (start_limits.max_frame_bytes > limits::k_max_negotiated_frame_bytes ||
         start_limits.stderr_ring_bytes > limits::k_stderr_ring_bytes ||
-        start_limits.max_link_frame_bytes > limits::k_max_link_frame_bytes ||
+        start_limits.max_link_frame_bytes > limits::k_max_negotiated_frame_bytes ||
         start_limits.max_link_frame_bytes < start_limits.max_frame_bytes ||
         start_limits.max_stdin_queue_bytes > limits::k_max_stdin_queue_bytes ||
-        start_limits.max_stdin_queue_bytes <= start_limits.max_frame_bytes)
+        start_limits.max_stdin_queue_bytes <= sdk::frame_queue_charge(start_limits.max_frame_bytes))
     {
         return reject(reason::k_frame_violation, "limits are outside the contract bounds");
     }

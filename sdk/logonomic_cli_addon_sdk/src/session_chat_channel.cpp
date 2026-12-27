@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -64,160 +66,287 @@ Session_chat_record record_metadata(const Session_chat_record& record)
     return result;
 }
 
-std::size_t record_data_bytes(const Session_chat_record& record)
+bool valid_record(const Session_chat_record& record)
 {
-    return serialize_json(encode_session_chat_record(record_metadata(record))).size() + record.text.size();
+    return decode_session_chat_record(encode_session_chat_record(record_metadata(record)), nullptr) &&
+        is_valid_utf8(record.text) && record.text.find('\0') == std::string::npos;
 }
 
-struct Projection
+/// The rows of a conversation in their order, and what a reader has of them.
+/// Every text is kept once. A change costs what it changes and not what the
+/// conversation has grown to.
+class Conversation
 {
-    Records records;
-    Requests requests;
-    std::size_t bytes = 0;
+public:
+    using Admission = std::function<bool(const Session_chat_record&)>;
+
+    /// Admission is asked about each row that is new or no longer the same.
+    explicit Conversation(Admission admission)
+    :
+        m_admission(std::move(admission))
+    {}
+
+    bool replace(Records records);
+    bool change(Session_chat_change change);
+
+    /// The ID of a widget names one row. While a source tells its changes one by
+    /// one, a widget that moves can stand in two.
+    bool widgets_are_distinct() const { return m_widget_rows == m_widgets.size(); }
+
+    const Session_chat_record* find(const std::string& id) const;
+
+    void clear();
+
+    /// The reader starts again without a row.
+    void restart_reader();
+
+    /// What the reader needs next. It has it once show() was called with it, or
+    /// with the same change and less of its text.
+    std::optional<Session_chat_change> next_change();
+    void show(const Session_chat_change& change);
+
+private:
+    struct Row
+    {
+        Session_chat_record record;
+        std::uint64_t incarnation = 0; // Ends when the source removes the row; its ID can come again.
+        std::uint64_t version     = 0; // Ends when anything but the end of the text changes.
+    };
+
+    struct Shown_row
+    {
+        std::string id;
+        std::uint64_t incarnation = 0;
+        std::uint64_t version     = 0;
+        std::size_t text_bytes    = 0;
+    };
+
+    std::size_t position_of(const std::string& id) const;
+    bool update(Row& row, Session_chat_record record);
+    bool insert(std::size_t position, Session_chat_record record);
+    void forget(const Row& row);
+    void hold_widget(const Session_chat_record& record);
+    void release_widget(const Session_chat_record& record);
+
+    Admission m_admission;
+    std::vector<Row> m_rows;
+    std::unordered_map<std::string, std::uint64_t> m_incarnations;
+    std::unordered_map<std::string, std::size_t> m_widgets; // How many rows have the widget with this ID.
+    std::size_t m_widget_rows   = 0;
+    std::uint64_t m_last_number = 0;
+
+    std::vector<Shown_row> m_shown;
+    std::size_t m_kept    = 0; // The source still has all that is shown before this row.
+    std::size_t m_settled = 0; // The reader has all rows before this one as they are.
 };
 
-bool apply_change(Projection& projection, const Session_chat_change& change)
+std::size_t Conversation::position_of(const std::string& id) const
 {
-    if (change.kind == Session_chat_change_kind::RESET) {
-        projection = {};
+    // An answer grows at the end.
+    std::size_t position = m_rows.size();
+    while (position && m_rows[position - 1].record.id != id) {
+        --position;
+    }
+    return position ? position - 1 : m_rows.size();
+}
+
+const Session_chat_record* Conversation::find(const std::string& id) const
+{
+    const auto position = position_of(id);
+    return position == m_rows.size() ? nullptr : &m_rows[position].record;
+}
+
+void Conversation::hold_widget(const Session_chat_record& record)
+{
+    if (record.widget) {
+        ++m_widgets[record.widget->id];
+        ++m_widget_rows;
+    }
+}
+
+void Conversation::release_widget(const Session_chat_record& record)
+{
+    if (record.widget) {
+        const auto held = m_widgets.find(record.widget->id);
+        if (!--held->second) {
+            m_widgets.erase(held);
+        }
+        --m_widget_rows;
+    }
+}
+
+bool Conversation::update(Row& row, Session_chat_record record)
+{
+    if (record == row.record) {
         return true;
     }
-    if (change.kind == Session_chat_change_kind::REQUEST_UPSERT ||
-        change.kind == Session_chat_change_kind::REQUEST_REMOVE)
-    {
-        auto& requests = projection.requests;
-        const auto& id = change.kind == Session_chat_change_kind::REQUEST_UPSERT ? change.request.id : change.id;
-        auto found = std::find_if(requests.begin(), requests.end(), [&](const auto& request) {
-            return request.id == id;
-        });
-        const auto previous = found == requests.end() ? 0 :
-            serialize_json(encode_session_chat_pending_request(*found)).size();
-        const auto next = change.kind == Session_chat_change_kind::REQUEST_REMOVE ? 0 :
-            serialize_json(encode_session_chat_pending_request(change.request)).size();
-        if (next > k_max_session_chat_retained_bytes - (projection.bytes - previous)) {
-            return false;
-        }
-        if (found != requests.end()) {
-            requests.erase(found);
-        }
-        if (change.kind == Session_chat_change_kind::REQUEST_UPSERT) {
-            if (requests.size() >= k_max_session_chat_pending_requests) {
-                return false;
-            }
-            requests.push_back(change.request);
-        }
-        projection.bytes = projection.bytes - previous + next;
-        return true;
-    }
-    auto& records = projection.records;
-    const auto& id = change.kind == Session_chat_change_kind::UPSERT ? change.record.id : change.id;
-    auto found = std::find_if(records.begin(), records.end(), [&](const auto& record) { return record.id == id; });
-    if (change.kind == Session_chat_change_kind::APPEND_TEXT) {
-        if (found == records.end() || change.revision < found->revision ||
-            change.text.size() > k_max_session_chat_retained_bytes - projection.bytes)
-        {
-            return false;
-        }
-        const auto previous = record_data_bytes(*found);
-        found->text += change.text;
-        found->revision = change.revision;
-        projection.bytes = projection.bytes - previous + record_data_bytes(*found);
-        return projection.bytes <= k_max_session_chat_retained_bytes;
-    }
-    const auto previous = found == records.end() ? 0 : record_data_bytes(*found);
-    const auto remaining = projection.bytes - previous;
-    if (change.kind == Session_chat_change_kind::UPSERT &&
-        ((found == records.end() && records.size() >= k_max_session_chat_retained_records) ||
-            record_data_bytes(change.record) > k_max_session_chat_retained_bytes - remaining))
-    {
+    if (record.revision < row.record.revision || !m_admission(record)) {
         return false;
     }
-    if (found != records.end()) {
-        records.erase(found);
+    const bool grown = same_metadata(record, row.record) && record.text.size() > row.record.text.size() &&
+        record.text.starts_with(row.record.text);
+    if (!grown) {
+        row.version = ++m_last_number;
     }
-    projection.bytes = remaining;
-    if (change.kind == Session_chat_change_kind::REMOVE) {
-        return true;
-    }
-    auto insertion = records.begin();
-    if (!change.after_id.empty()) {
-        insertion = std::find_if(records.begin(), records.end(), [&](const auto& record) {
-            return record.id == change.after_id;
-        });
-        if (insertion == records.end()) {
-            return false;
-        }
-        ++insertion;
-    }
-    records.insert(insertion, change.record);
-    projection.bytes += record_data_bytes(change.record);
+    release_widget(row.record);
+    hold_widget(record);
+    row.record = std::move(record);
     return true;
 }
 
-std::optional<Session_chat_change> next_change(const Projection& shown, const Projection& desired, bool reset)
+bool Conversation::insert(std::size_t position, Session_chat_record record)
 {
-    if (reset) {
-        return Session_chat_change{};
+    if (!m_admission(record) || !m_incarnations.emplace(record.id, m_last_number + 1).second) {
+        return false;
     }
-    for (const auto& request : shown.requests) {
-        if (std::none_of(desired.requests.begin(), desired.requests.end(), [&](const auto& current) {
-            return current.id == request.id;
-        })) {
-            Session_chat_change change;
-            change.kind = Session_chat_change_kind::REQUEST_REMOVE;
-            change.id = request.id;
-            return change;
+    ++m_last_number;
+    hold_widget(record);
+    m_rows.insert(m_rows.begin() + position, Row{std::move(record), m_last_number, m_last_number});
+    return true;
+}
+
+void Conversation::forget(const Row& row)
+{
+    release_widget(row.record);
+    m_incarnations.erase(row.record.id);
+    m_kept = 0;
+}
+
+bool Conversation::replace(Records records)
+{
+    std::size_t first = 0;
+    while (first < std::min(records.size(), m_rows.size()) && records[first] == m_rows[first].record) {
+        ++first;
+    }
+    m_settled = std::min(m_settled, first);
+
+    std::vector<Row> former(
+        std::make_move_iterator(m_rows.begin() + first), std::make_move_iterator(m_rows.end()));
+    m_rows.resize(first);
+    std::unordered_map<std::string, std::size_t> positions;
+    for (std::size_t i = 0; i != former.size(); ++i) {
+        positions.emplace(former[i].record.id, i);
+    }
+    for (std::size_t i = first; i != records.size(); ++i) {
+        const auto known = positions.find(records[i].id);
+        if (known == positions.end()) {
+            if (!insert(i, std::move(records[i]))) {
+                return false;
+            }
+            continue;
+        }
+        m_rows.push_back(std::move(former[known->second]));
+        positions.erase(known);
+        if (!update(m_rows.back(), std::move(records[i]))) {
+            return false;
         }
     }
-    for (const auto& request : desired.requests) {
-        const auto found = std::find_if(shown.requests.begin(), shown.requests.end(), [&](const auto& current) {
-            return current.id == request.id;
-        });
-        if (found == shown.requests.end() || *found != request) {
-            Session_chat_change change;
-            change.kind = Session_chat_change_kind::REQUEST_UPSERT;
-            change.request = request;
-            return change;
+    for (const auto& [id, position] : positions) {
+        forget(former[position]);
+    }
+    return true;
+}
+
+bool Conversation::change(Session_chat_change change)
+{
+    const auto& id = change.kind == Session_chat_change_kind::UPSERT ? change.record.id : change.id;
+    const bool known    = m_incarnations.contains(id);
+    const auto position = known ? position_of(id) : m_rows.size();
+    if (change.kind == Session_chat_change_kind::UPSERT) {
+        std::size_t target = 0;
+        if (!change.after_id.empty()) {
+            const auto previous = position_of(change.after_id);
+            if (previous == m_rows.size() || previous == position) {
+                return false;
+            }
+            target = previous + 1;
         }
+        if (!known) {
+            m_settled = std::min(m_settled, target);
+            return insert(target, std::move(change.record));
+        }
+        const auto row = m_rows.begin() + position;
+        if (position < target) {
+            std::rotate(row, row + 1, m_rows.begin() + target);
+            --target;
+        }
+        else {
+            std::rotate(m_rows.begin() + target, row, row + 1);
+        }
+        m_settled = std::min({m_settled, position, target});
+        return update(m_rows[target], std::move(change.record));
     }
-    std::unordered_map<std::string_view, std::uint64_t> desired_revisions;
-    desired_revisions.reserve(desired.records.size());
-    for (const auto& record : desired.records) {
-        desired_revisions.emplace(record.id, record.revision);
+    if (!known) {
+        return change.kind == Session_chat_change_kind::REMOVE;
     }
-    for (const auto& record : shown.records) {
-        // A provider can remove a block and use its ID again. When both came
-        // unseen, only the revision that starts over still tells of the removal.
-        const auto current = desired_revisions.find(record.id);
-        if (current == desired_revisions.end() || current->second < record.revision) {
+    m_settled = std::min(m_settled, position);
+    auto& row = m_rows[position];
+    if (change.kind == Session_chat_change_kind::REMOVE) {
+        forget(row);
+        m_rows.erase(m_rows.begin() + position);
+        return true;
+    }
+    if (change.revision <= row.record.revision || !is_valid_utf8(change.text) ||
+        change.text.find('\0') != std::string::npos)
+    {
+        return false;
+    }
+    row.record.text += change.text;
+    row.record.revision = change.revision;
+    return true;
+}
+
+void Conversation::clear()
+{
+    m_rows.clear();
+    m_incarnations.clear();
+    m_widgets.clear();
+    m_widget_rows = 0;
+    m_kept        = 0;
+    m_settled     = 0;
+}
+
+void Conversation::restart_reader()
+{
+    m_shown.clear();
+    m_kept    = 0;
+    m_settled = 0;
+}
+
+std::optional<Session_chat_change> Conversation::next_change()
+{
+    for (; m_kept < m_shown.size(); ++m_kept) {
+        const auto current = m_incarnations.find(m_shown[m_kept].id);
+        if (current == m_incarnations.end() || current->second != m_shown[m_kept].incarnation) {
             Session_chat_change change;
             change.kind = Session_chat_change_kind::REMOVE;
-            change.id = record.id;
+            change.id   = m_shown[m_kept].id;
             return change;
         }
     }
-    for (std::size_t i = 0; i != desired.records.size(); ++i) {
-        const auto& record = desired.records[i];
-        if (i < shown.records.size() && shown.records[i] == record) {
+    for (; m_settled < m_rows.size(); ++m_settled) {
+        const auto& row    = m_rows[m_settled];
+        const auto& record = row.record;
+        const auto* shown  = m_settled < m_shown.size() ? &m_shown[m_settled] : nullptr;
+        const bool begun   = shown && shown->incarnation == row.incarnation && shown->version == row.version;
+        if (begun && shown->text_bytes == record.text.size()) {
             continue;
         }
         Session_chat_change change;
-        if (i < shown.records.size() && same_metadata(shown.records[i], record) &&
-            record.text.size() > shown.records[i].text.size() && record.text.starts_with(shown.records[i].text))
-        {
-            change.kind = Session_chat_change_kind::APPEND_TEXT;
-            change.id = record.id;
+        const auto rest  = std::string_view(record.text).substr(begun ? shown->text_bytes : 0);
+        const auto chunk = rest.substr(0, utf8_prefix(rest, k_max_session_chat_text_chunk_bytes));
+        if (begun) {
+            change.kind     = Session_chat_change_kind::APPEND_TEXT;
+            change.id       = record.id;
             change.revision = record.revision;
-            const std::string_view tail(record.text.data() + shown.records[i].text.size(),
-                record.text.size() - shown.records[i].text.size());
-            change.text = tail.substr(0, utf8_prefix(tail, k_max_session_chat_text_chunk_bytes));
+            change.text     = chunk;
         }
         else {
-            change.kind = Session_chat_change_kind::UPSERT;
-            change.record = record_metadata(record);
-            change.record.text = record.text.substr(0, utf8_prefix(record.text, k_max_session_chat_text_chunk_bytes));
-            if (i) {
-                change.after_id = desired.records[i - 1].id;
+            change.kind        = Session_chat_change_kind::UPSERT;
+            change.record      = record_metadata(record);
+            change.record.text = chunk;
+            if (m_settled) {
+                change.after_id = m_rows[m_settled - 1].record.id;
             }
         }
         return change;
@@ -225,28 +354,30 @@ std::optional<Session_chat_change> next_change(const Projection& shown, const Pr
     return std::nullopt;
 }
 
-bool valid_records(const Records& records, std::size_t& bytes, Contract_failure* failure)
+void Conversation::show(const Session_chat_change& change)
 {
-    if (records.size() > k_max_session_chat_retained_records) {
-        set_failure(failure, "session_chat_resync_required", "native record count exceeds the channel bound");
-        return false;
+    if (change.kind == Session_chat_change_kind::REMOVE) {
+        m_shown.erase(m_shown.begin() + m_kept);
+        return;
     }
-    std::unordered_set<std::string_view> ids;
-    std::unordered_set<std::string_view> widget_ids;
-    bytes = 0;
-    for (const auto& record : records) {
-        bytes += record_data_bytes(record);
-        const auto metadata = record_metadata(record);
-        if (bytes > k_max_session_chat_retained_bytes ||
-            !decode_session_chat_record(encode_session_chat_record(metadata), failure) ||
-            !is_valid_utf8(record.text) || record.text.find('\0') != std::string::npos ||
-            !ids.insert(record.id).second || (record.widget && !widget_ids.insert(record.widget->id).second))
-        {
-            set_failure(failure, "session_chat_resync_required", "native records violate the bounded rich contract");
-            return false;
-        }
+    if (change.kind == Session_chat_change_kind::APPEND_TEXT) {
+        m_shown[m_settled].text_bytes += change.text.size();
+        return;
     }
-    return true;
+    const auto& row     = m_rows[m_settled];
+    const auto place    = m_shown.begin() + m_settled;
+    const auto previous = std::find_if(place, m_shown.end(), [&](const auto& shown) {
+        return shown.incarnation == row.incarnation;
+    });
+    Shown_row shown{row.record.id, row.incarnation, row.version, change.record.text.size()};
+    if (previous == m_shown.end()) {
+        m_shown.insert(place, std::move(shown));
+        ++m_kept;
+    }
+    else {
+        std::rotate(place, previous, previous + 1);
+        *place = std::move(shown);
+    }
 }
 
 Session_chat_mutation_result outcome(Session_chat_disposition disposition, const char* reason)
@@ -292,6 +423,11 @@ struct Session_chat_channel::Impl
     explicit Impl(std::string id, Handlers operations)
     :
         stream_id(std::move(id)),
+        conversation([this](const Session_chat_record& record) {
+            return valid_record(record) && resource_current(record.resource) &&
+                resource_current(record.data_resource) &&
+                (!record.widget || resource_current(record.widget->resource));
+        }),
         handlers(std::move(operations))
     {}
 
@@ -311,11 +447,83 @@ struct Session_chat_channel::Impl
         return found != resources.end() && found->second->reference == *reference;
     }
 
+    std::optional<Session_chat_change> next_change()
+    {
+        if (reset_pending) {
+            return Session_chat_change{};
+        }
+        const auto with_id = [](const Requests& requests, const std::string& id) {
+            return std::find_if(requests.begin(), requests.end(), [&](const auto& request) { return request.id == id; });
+        };
+        for (const auto& request : shown_requests) {
+            if (with_id(requests, request.id) == requests.end()) {
+                Session_chat_change change;
+                change.kind = Session_chat_change_kind::REQUEST_REMOVE;
+                change.id   = request.id;
+                return change;
+            }
+        }
+        for (const auto& request : requests) {
+            const auto shown = with_id(shown_requests, request.id);
+            if (shown == shown_requests.end() || *shown != request) {
+                Session_chat_change change;
+                change.kind    = Session_chat_change_kind::REQUEST_UPSERT;
+                change.request = request;
+                return change;
+            }
+        }
+        return conversation.next_change();
+    }
+
+    void show(const Session_chat_change& change)
+    {
+        switch (change.kind) {
+            case Session_chat_change_kind::RESET:
+                reset_pending = false;
+                shown_requests.clear();
+                conversation.restart_reader();
+                break;
+            case Session_chat_change_kind::REQUEST_REMOVE:
+            case Session_chat_change_kind::REQUEST_UPSERT:
+            {
+                const bool gone = change.kind == Session_chat_change_kind::REQUEST_REMOVE;
+                const auto& id  = gone ? change.id : change.request.id;
+                std::erase_if(shown_requests, [&](const auto& request) { return request.id == id; });
+                if (!gone) {
+                    shown_requests.push_back(change.request);
+                }
+                break;
+            }
+            default:
+                conversation.show(change);
+                break;
+        }
+    }
+
+    /// What a source says of its rows. After a contradiction nothing of the view can be relied on.
+    bool publish(const std::function<bool()>& tell, Contract_failure* failure)
+    {
+        const std::lock_guard lock(mutex);
+        if (closed || resync_required) {
+            set_failure(failure, "session_chat_closed", "the native chat activation is unavailable");
+            return false;
+        }
+        if (!tell()) {
+            resync_required = true;
+            retire_authority();
+            changed.notify_all();
+            set_failure(failure, "session_chat_resync_required", "native chat content violates the rich contract");
+            return false;
+        }
+        changed.notify_all();
+        return true;
+    }
+
     void retire_authority()
     {
-        desired = {};
+        conversation.clear();
+        requests.clear();
         resources.clear();
-        resource_bytes = 0;
         input_available = false;
         input_reason = "native_input_unavailable";
         if (working) {
@@ -410,14 +618,14 @@ struct Session_chat_channel::Impl
     std::string cursor;
     std::string pending_input_cursor;
     std::optional<Session_chat_batch> pending;
-    Projection desired;
-    Projection shown;
+    Conversation conversation;
+    Requests requests;
+    Requests shown_requests;
     Handlers handlers;
     Refresh_handler refresh_handler;
     std::unordered_map<std::string, Mutation> mutations;
     std::unordered_map<std::string, std::shared_ptr<Resource>> resources;
     std::unordered_set<std::string> resource_ids;
-    std::uint64_t resource_bytes = 0;
     std::unordered_map<std::string, Request_claim> request_claims;
     std::unordered_map<std::string, std::uint64_t> request_revisions;
 };
@@ -471,98 +679,63 @@ bool Session_chat_channel::dispatch_if_current(
 
 bool Session_chat_channel::replace_records(Records records, Contract_failure* failure)
 {
-    std::size_t bytes = 0;
-    bool valid = valid_records(records, bytes, failure);
-    auto& state = *m_impl;
-    const std::lock_guard lock(state.mutex);
-    if (state.closed || state.resync_required) {
-        set_failure(failure, "session_chat_closed", "the native chat activation is unavailable");
-        return false;
-    }
-    std::size_t request_bytes = 0;
-    for (const auto& request : state.desired.requests) {
-        request_bytes += serialize_json(encode_session_chat_pending_request(request)).size();
-    }
-    valid = valid && bytes <= k_max_session_chat_retained_bytes - request_bytes;
-    std::unordered_map<std::string_view, std::uint64_t> previous_revisions;
-    previous_revisions.reserve(state.desired.records.size());
-    for (const auto& record : state.desired.records) {
-        previous_revisions.emplace(record.id, record.revision);
-    }
-    for (const auto& record : records) {
-        valid = valid && state.resource_current(record.resource) && state.resource_current(record.data_resource) &&
-            (!record.widget || state.resource_current(record.widget->resource));
-        const auto previous = previous_revisions.find(record.id);
-        valid = valid && (previous == previous_revisions.end() || record.revision >= previous->second);
-    }
-    if (!valid) {
-        state.resync_required = true;
-        state.retire_authority();
-        state.changed.notify_all();
-        set_failure(failure, "session_chat_resync_required", "native record metadata, resource or bound is invalid");
-        return false;
-    }
-    state.desired.records = std::move(records);
-    state.desired.bytes = bytes + request_bytes;
-    state.changed.notify_all();
-    return true;
+    return m_impl->publish(
+        [&] {
+            return m_impl->conversation.replace(std::move(records)) && m_impl->conversation.widgets_are_distinct();
+        },
+        failure);
+}
+
+bool Session_chat_channel::change_records(
+    std::vector<Session_chat_change> changes, Contract_failure* failure)
+{
+    return m_impl->publish(
+        [&] {
+            return std::all_of(changes.begin(), changes.end(), [&](auto& change) {
+                return m_impl->conversation.change(std::move(change));
+            }) && m_impl->conversation.widgets_are_distinct();
+        },
+        failure);
 }
 
 bool Session_chat_channel::replace_requests(Requests requests, Contract_failure* failure)
 {
     auto& state = *m_impl;
-    const std::lock_guard lock(state.mutex);
-    if (state.closed || state.resync_required) {
-        set_failure(failure, "session_chat_closed", "the native chat activation is unavailable");
-        return false;
-    }
-    std::erase_if(requests, [&](const auto& request) {
-        const auto claim = state.request_claims.find(request.id);
-        if (claim == state.request_claims.end() || claim->second.revision != request.revision) {
-            return false;
-        }
-        const auto mutation = state.mutations.find(claim->second.operation_id);
-        return mutation != state.mutations.end() && mutation->second.result &&
-            mutation->second.result->disposition == Session_chat_disposition::ACCEPTED;
-    });
-    std::unordered_set<std::string> ids;
-    std::size_t bytes = 0;
-    bool valid = requests.size() <= k_max_session_chat_pending_requests;
-    std::size_t new_identities = 0;
-    for (const auto& request : requests) {
-        const auto encoded = encode_session_chat_pending_request(request);
-        valid = valid && decode_session_chat_pending_request(encoded, failure).has_value() &&
-            state.resource_current(request.data_resource) && ids.insert(request.id).second;
-        bytes += serialize_json(encoded).size();
-        const auto revision = state.request_revisions.find(request.id);
-        const bool still_pending = std::any_of(state.desired.requests.begin(), state.desired.requests.end(),
-            [&](const auto& pending) { return pending.id == request.id; });
-        if (revision == state.request_revisions.end()) {
-            ++new_identities;
-        }
-        else {
-            valid = valid && (still_pending ? request.revision >= revision->second : request.revision > revision->second);
-        }
-    }
-    for (const auto& record : state.desired.records) {
-        bytes += record_data_bytes(record);
-    }
-    if (!valid || bytes > k_max_session_chat_retained_bytes ||
-        new_identities > k_max_session_chat_mutations - state.request_revisions.size())
-    {
-        state.resync_required = true;
-        state.retire_authority();
-        state.changed.notify_all();
-        set_failure(failure, "session_chat_resync_required", "native requests violate the bounded rich contract");
-        return false;
-    }
-    for (const auto& request : requests) {
-        state.request_revisions[request.id] = request.revision;
-    }
-    state.desired.requests = std::move(requests);
-    state.desired.bytes = bytes;
-    state.changed.notify_all();
-    return true;
+    return state.publish(
+        [&] {
+            std::erase_if(requests, [&](const auto& request) {
+                const auto claim = state.request_claims.find(request.id);
+                if (claim == state.request_claims.end() || claim->second.revision != request.revision) {
+                    return false;
+                }
+                const auto mutation = state.mutations.find(claim->second.operation_id);
+                return mutation != state.mutations.end() && mutation->second.result &&
+                    mutation->second.result->disposition == Session_chat_disposition::ACCEPTED;
+            });
+            std::unordered_set<std::string_view> ids;
+            for (const auto& request : requests) {
+                if (!decode_session_chat_pending_request(encode_session_chat_pending_request(request), nullptr) ||
+                    !state.resource_current(request.data_resource) || !ids.insert(request.id).second)
+                {
+                    return false;
+                }
+                const auto known = state.request_revisions.find(request.id);
+                if (known == state.request_revisions.end()) {
+                    continue;
+                }
+                const bool still_pending = std::any_of(state.requests.begin(), state.requests.end(),
+                    [&](const auto& pending) { return pending.id == request.id; });
+                if (request.revision < known->second || (!still_pending && request.revision == known->second)) {
+                    return false;
+                }
+            }
+            for (const auto& request : requests) {
+                state.request_revisions[request.id] = request.revision;
+            }
+            state.requests = std::move(requests);
+            return true;
+        },
+        failure);
 }
 
 void Session_chat_channel::set_features(std::vector<Session_chat_feature> features)
@@ -650,15 +823,11 @@ bool Session_chat_channel::add_resource(Session_chat_resource resource, Resource
     }
     auto& state = *m_impl;
     const std::lock_guard lock(state.mutex);
-    if (state.closed || state.resync_required || state.resource_ids.contains(resource.id) ||
-        state.resource_ids.size() >= k_max_session_chat_resources ||
-        resource.byte_length > k_max_session_chat_resource_bytes - state.resource_bytes)
-    {
-        set_failure(failure, "session_chat_resource_unavailable", "resource identity is retired or budget exhausted");
+    if (state.closed || state.resync_required || state.resource_ids.contains(resource.id)) {
+        set_failure(failure, "session_chat_resource_unavailable", "resource identity is retired");
         return false;
     }
     state.resource_ids.insert(resource.id);
-    state.resource_bytes += resource.byte_length;
     const auto id = resource.id;
     state.resources.emplace(id, std::make_shared<Impl::Resource>(
         Impl::Resource{std::move(resource), std::move(reader)}));
@@ -746,7 +915,8 @@ void Session_chat_channel::close()
     const std::lock_guard lock(m_impl->mutex);
     m_impl->closed = true;
     m_impl->retire_authority();
-    m_impl->shown = {};
+    m_impl->shown_requests.clear();
+    m_impl->conversation.restart_reader();
     m_impl->pending.reset();
     m_impl->refresh_handler = {};
     m_impl->changed.notify_all();
@@ -833,38 +1003,25 @@ std::optional<Session_chat_batch> Session_chat_channel::observe(Invocation_conte
         batch.features = state.features;
         batch.history_complete = state.history_complete;
         batch.history_coverage = state.history_coverage;
-        if (next_change(state.shown, state.desired, state.reset_pending)) {
+        if (auto change = state.next_change()) {
             batch.cursor = state.stream_id + ":" + std::to_string(++state.next_cursor);
-            while (batch.changes.size() < request.limit) {
-                auto change = next_change(state.shown, state.desired, state.reset_pending);
-                if (!change) {
-                    break;
-                }
-                batch.changes.push_back(std::move(*change));
-                auto& last = batch.changes.back();
-                auto& text = last.kind == Session_chat_change_kind::UPSERT ? last.record.text : last.text;
-                while (serialize_json(encode_session_chat_batch(batch)).size() > k_max_session_chat_batch_bytes &&
-                    !text.empty())
-                {
+            auto bytes = serialize_json(encode_session_chat_batch(batch)).size();
+            for (; change && batch.changes.size() < request.limit; change = state.next_change()) {
+                auto& text = change->kind == Session_chat_change_kind::UPSERT ? change->record.text : change->text;
+                // With the comma that separates it from the one before.
+                auto added = serialize_json(encode_session_chat_change(*change)).size() + 1;
+                while (bytes + added > k_max_session_chat_batch_bytes && !text.empty()) {
                     text.resize(utf8_prefix(text, text.size() / 2));
+                    added = serialize_json(encode_session_chat_change(*change)).size() + 1;
                 }
-                if (serialize_json(encode_session_chat_batch(batch)).size() > k_max_session_chat_batch_bytes ||
-                    (last.kind == Session_chat_change_kind::APPEND_TEXT && text.empty()))
+                if (bytes + added > k_max_session_chat_batch_bytes ||
+                    (change->kind == Session_chat_change_kind::APPEND_TEXT && text.empty()))
                 {
-                    batch.changes.pop_back();
                     break;
                 }
-                // Every exposed intermediate projection must fit even when a
-                // coalesced update grows an early record before removing a later one.
-                if (!apply_change(state.shown, last)) {
-                    state.resync_required = true;
-                    state.retire_authority();
-                    set_failure(failure, "session_chat_resync_required", "exposed conversation exceeds its bound");
-                    return std::nullopt;
-                }
-                if (last.kind == Session_chat_change_kind::RESET) {
-                    state.reset_pending = false;
-                }
+                bytes += added;
+                state.show(*change);
+                batch.changes.push_back(std::move(*change));
             }
             if (batch.changes.empty()) {
                 state.resync_required = true;
@@ -872,7 +1029,7 @@ std::optional<Session_chat_batch> Session_chat_channel::observe(Invocation_conte
                 set_failure(failure, "session_chat_resync_required", "a native record cannot fit the wire page");
                 return std::nullopt;
             }
-            batch.more = next_change(state.shown, state.desired, state.reset_pending).has_value();
+            batch.more = change.has_value();
             batch.history_complete = state.history_complete && !batch.more;
             state.pending_input_cursor = request.cursor;
             state.cursor = batch.cursor;
@@ -925,9 +1082,9 @@ Session_chat_mutation_result Session_chat_channel::respond(Invocation_context& c
     bool owns_claim = false;
     auto result = state.mutate(context, k_session_chat_respond_operation, request, encoded, state.handlers.respond,
         [&]() -> std::optional<Session_chat_mutation_result> {
-            const auto found = std::find_if(state.desired.requests.begin(), state.desired.requests.end(),
+            const auto found = std::find_if(state.requests.begin(), state.requests.end(),
                 [&](const auto& pending) { return pending.id == request.request_id; });
-            if (found == state.desired.requests.end() || found->revision != request.revision ||
+            if (found == state.requests.end() || found->revision != request.revision ||
                 !found->response_available || !state.feature_available(session_chat_request_kind_name(found->kind)))
             {
                 return unavailable("native_request_unavailable");
@@ -945,7 +1102,7 @@ Session_chat_mutation_result Session_chat_channel::respond(Invocation_context& c
         const auto claim = state.request_claims.find(request.request_id);
         if (claim != state.request_claims.end() && claim->second.operation_id == request.operation_id) {
             if (result.disposition == Session_chat_disposition::ACCEPTED) {
-                std::erase_if(state.desired.requests, [&](const auto& pending) {
+                std::erase_if(state.requests, [&](const auto& pending) {
                     return pending.id == request.request_id && pending.revision == request.revision;
                 });
                 state.changed.notify_all();
@@ -971,9 +1128,8 @@ Session_chat_mutation_result Session_chat_channel::app_action(Invocation_context
     auto& state = *m_impl;
     return state.mutate(context, k_session_chat_app_action_operation, request, encoded, state.handlers.app_action,
         [&]() -> std::optional<Session_chat_mutation_result> {
-            const auto record = std::find_if(state.desired.records.begin(), state.desired.records.end(),
-                [&](const auto& current) { return current.id == request.record_id; });
-            if (!state.feature_available("widgets") || record == state.desired.records.end() ||
+            const auto* record = state.conversation.find(request.record_id);
+            if (!state.feature_available("widgets") || !record ||
                 record->message_id != request.message_id || record->tool_call_id != request.tool_call_id ||
                 !record->widget || record->widget->id != request.widget_id ||
                 record->widget->tool_call_id != request.tool_call_id ||
@@ -985,6 +1141,19 @@ Session_chat_mutation_result Session_chat_channel::app_action(Invocation_context
             }
             return std::nullopt;
         });
+}
+
+Session_chat_mutation_result Session_chat_channel::interrupt(Invocation_context& context,
+    const Session_chat_interrupt_request& request)
+{
+    const auto encoded = encode_session_chat_interrupt_request(request);
+    if (!decode_session_chat_interrupt_request(encoded, nullptr)) {
+        return outcome(Session_chat_disposition::REJECTED, "invalid_chat_interrupt");
+    }
+    // Whether an answer runs only the program knows at this moment.
+    auto& state = *m_impl;
+    return state.mutate(context, k_session_chat_interrupt_operation, request, encoded, state.handlers.interrupt,
+        [] { return std::optional<Session_chat_mutation_result>(); });
 }
 
 } // namespace logonomic::cli_addon

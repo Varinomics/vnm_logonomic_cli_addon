@@ -1,14 +1,13 @@
+import { constants } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { isAbsolute } from "node:path";
 
-const max_frame = 16 * 1024 * 1024;
-const max_state = 8 * 1024 * 1024;
+const max_resource = 64 * 1024 * 1024; // The contract describes no larger one.
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const nonce = value => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 const copy = value => JSON.parse(JSON.stringify(value));
-const bytes = value => Buffer.byteLength(JSON.stringify(value));
 const unavailable = reason => ({ disposition: "unavailable", reason });
 const active_registrations = new Set();
 
@@ -21,6 +20,24 @@ function canonical(value)
         return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
     }
     return value;
+}
+
+/** Whether two values are the same as JSON, where a member that is undefined
+ * does not exist. */
+function same(a, b)
+{
+    if (a === b) {
+        return true;
+    }
+    if (Array.isArray(a) && Array.isArray(b)) {
+        return a.length === b.length && a.every((value, index) => same(value, b[index]));
+    }
+    if (!object(a) || !object(b)) {
+        return false;
+    }
+    const names = value => Object.keys(value).filter(name => value[name] !== undefined);
+    const own = names(a);
+    return own.length === names(b).length && own.every(name => same(a[name], b[name]));
 }
 
 /** Native providers supply content and authority; this endpoint owns only the
@@ -58,7 +75,6 @@ export async function start_native_chat_endpoint({ registration_file, list, open
         held.view?.close?.();
         held.view = undefined;
         held.frames = [];
-        held.frame_bytes = 0;
     }
 
     function send(socket, value)
@@ -66,12 +82,7 @@ export async function start_native_chat_endpoint({ registration_file, list, open
         if (socket.destroyed) {
             return false;
         }
-        const line = `${JSON.stringify(value)}\n`;
-        if (Buffer.byteLength(line) > max_frame || socket.writableLength + Buffer.byteLength(line) > max_frame) {
-            socket.destroy();
-            return false;
-        }
-        socket.write(line);
+        socket.write(`${JSON.stringify(value)}\n`);
         return true;
     }
 
@@ -104,7 +115,7 @@ export async function start_native_chat_endpoint({ registration_file, list, open
                 return;
             }
             const held = { authority, controller: new AbortController(), closed: false, view: undefined,
-                receipts: new Map(), pending: 0, ready: false, frames: [], frame_bytes: 0, sequence: 0 };
+                receipts: new Map(), pending: 0, ready: false, frames: [], sequence: 0 };
             views.set(payload.stream_id, held);
             socket.once("close", () => retire(held));
             const emit = frame => {
@@ -123,12 +134,6 @@ export async function start_native_chat_endpoint({ registration_file, list, open
                     }
                 }
                 else {
-                    const size = bytes(frame);
-                    if (held.frame_bytes + size > max_frame) {
-                        socket.destroy();
-                        return;
-                    }
-                    held.frame_bytes += size;
                     held.frames.push(copy(frame));
                 }
             };
@@ -160,7 +165,6 @@ export async function start_native_chat_endpoint({ registration_file, list, open
                     }
                 }
                 held.frames = [];
-                held.frame_bytes = 0;
             }
             catch {
                 socket.destroy();
@@ -229,9 +233,6 @@ export async function start_native_chat_endpoint({ registration_file, list, open
                 },
             })).then(value => {
                 const reply = object(value) && object(value.result) ? value : { result: value };
-                if (bytes(reply) > max_frame) {
-                    throw new Error("native_chat_result_capacity");
-                }
                 // A late explicit native receipt remains usable after a
                 // transport timeout or observer close. Never dispatch again.
                 entry.reply = reply;
@@ -261,27 +262,28 @@ export async function start_native_chat_endpoint({ registration_file, list, open
         socket.once("close", () => sockets.delete(socket));
         const deadline = setTimeout(() => socket.destroy(), 5000);
         deadline.unref();
-        let input = Buffer.alloc(0);
+        // A request is as long as what a person sends. Node holds no longer text
+        // than MAX_STRING_LENGTH, so nothing beyond it is kept.
+        const parts = [];
+        let size = 0;
         let received = false;
         socket.on("data", chunk => {
-            if (received || input.length + chunk.length > max_frame) {
+            const end = chunk.indexOf(10);
+            size += chunk.length;
+            if (received || size > constants.MAX_STRING_LENGTH || (end >= 0 && end !== chunk.length - 1)) {
                 socket.destroy();
                 return;
             }
-            input = Buffer.concat([input, chunk]);
-            const end = input.indexOf(10);
+            parts.push(chunk);
             if (end < 0) {
+                deadline.refresh();
                 return;
             }
             received = true;
             clearTimeout(deadline);
-            if (end !== input.length - 1) {
-                socket.destroy();
-                return;
-            }
             try {
-                const request = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(input.subarray(0, end)));
-                input = Buffer.alloc(0);
+                const request = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts, size - 1)));
+                parts.length = 0;
                 void dispatch(socket, request).catch(() => socket.destroy());
             }
             catch {
@@ -365,26 +367,25 @@ export function native_error_sentence(texts)
 }
 
 /** Diff admitted ordered records without taking ownership of native requests,
- * resource lifetimes or stream state. Text-only growth uses bounded deltas. */
+ * resource lifetimes or stream state. Text-only growth uses bounded deltas. What
+ * has not changed is neither copied nor written again. */
 export function native_chat_record_changes(records, previous_records, previous_order)
 {
     const next_records = new Map();
     const changes = [];
     const predecessors = new Map(previous_order.map((id, index) => [id, index ? previous_order[index - 1] : ""]));
     for (let index = 0; index < records.length; ++index) {
-        const item = copy(records[index]);
-        const previous = previous_records.get(item.id);
-        item.revision = previous?.revision ?? 1;
+        const record = records[index];
+        const previous = previous_records.get(record.id);
         const after_id = index ? records[index - 1].id : "";
-        const moved = predecessors.get(item.id) !== after_id;
-        if (!previous || moved || JSON.stringify(item) !== JSON.stringify(previous)) {
-            if (previous) {
-                ++item.revision;
-            }
+        const moved = predecessors.get(record.id) !== after_id;
+        let item = previous;
+        if (!previous || moved || !same({ ...record, revision: previous.revision }, previous)) {
+            item = { ...copy(record), revision: previous ? previous.revision + 1 : 1 };
             const delta = previous && typeof item.text === "string" && typeof previous.text === "string" &&
                 item.text.startsWith(previous.text) ? item.text.slice(previous.text.length) : "";
             if (!moved && delta && Buffer.byteLength(delta) <= 16384 &&
-                JSON.stringify({ ...previous, text: "", revision: 0 }) === JSON.stringify({ ...item, text: "", revision: 0 }))
+                same({ ...previous, text: "", revision: 0 }, { ...item, text: "", revision: 0 }))
             {
                 changes.push({ kind: "append_text", id: item.id, revision: item.revision, text: delta });
             }
@@ -397,7 +398,7 @@ export function native_chat_record_changes(records, previous_records, previous_o
     return { records: next_records, order: records.map(item => item.id), changes };
 }
 
-/** A bounded native projection. Providers map their own native identities and
+/** A native projection. Providers map their own native identities and
  * operations; this class compares ordered records and owns opaque bytes. */
 export class Native_chat_projection
 {
@@ -410,8 +411,6 @@ export class Native_chat_projection
         this.resources = new Map();
         this.resource_keys = new Map();
         this.added_resources = [];
-        this.resource_bytes = 0;
-        this.resource_count = 0;
         this.request_revision = 0;
         this.sequence = 0;
         this.closed = false;
@@ -426,15 +425,13 @@ export class Native_chat_projection
         if (this.resource_keys.has(digest)) {
             return this.resource_keys.get(digest);
         }
-        if (this.closed || this.resource_count >= 256 || this.resource_bytes + content.length > 64 * 1024 * 1024) {
+        if (this.closed || content.length > max_resource) {
             throw new Error("native_chat_resource_capacity");
         }
         const reference = { id: randomBytes(16).toString("hex"), version: digest, mime_type, byte_length: content.length };
         this.resources.set(reference.id, { reference, content });
         this.resource_keys.set(digest, reference);
         this.added_resources.push(reference);
-        this.resource_bytes += content.length;
-        ++this.resource_count;
         return reference;
     }
 
@@ -458,7 +455,6 @@ export class Native_chat_projection
         this.order = [];
         this.resources.clear();
         this.resource_keys.clear();
-        this.resource_bytes = 0;
         this.added_resources = [];
         this.needs_reset = true;
     }
@@ -466,10 +462,6 @@ export class Native_chat_projection
     publish(records, requests, state)
     {
         if (this.closed) {
-            return;
-        }
-        if (records.length > 16384 || requests.length > 128 || bytes([records, requests, state]) > max_state) {
-            this.fail("native_chat_retained_capacity");
             return;
         }
         const reset = this.needs_reset;
@@ -551,6 +543,5 @@ export class Native_chat_projection
         this.added_resources = [];
         this.order = [];
         this.state = undefined;
-        this.resource_bytes = 0;
     }
 }

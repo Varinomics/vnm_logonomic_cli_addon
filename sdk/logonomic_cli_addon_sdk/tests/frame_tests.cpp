@@ -87,6 +87,10 @@ bool test_frame_decoder()
             "frame of exactly k_max_frame_bytes is accepted");
         ok &= check(!decoder.feed(std::string(bound, 'c') + "\n") && decoder.violation() == addon::Frame_violation::OVERSIZE_FRAME, id,
             "frame of k_max_frame_bytes + 1 is oversize");
+        ok &= check(addon::frame_queue_charge(bound - 1) == bound - 1 && addon::frame_queue_charge(bound) == bound, id,
+            "a frame that every peer reads counts whole in a queue");
+        ok &= check(addon::frame_queue_charge(16 * bound) == bound, id,
+            "a longer frame counts like the longest of those");
     }
 
     addon::Json_value object = addon::Json_value::object();

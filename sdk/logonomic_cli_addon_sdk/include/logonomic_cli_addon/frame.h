@@ -1,7 +1,9 @@
 #pragma once
 
 #include "logonomic_cli_addon/json.h"
+#include "logonomic_cli_addon/limits.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -43,7 +45,7 @@ public:
 
     bool next_frame(std::string& out_frame);
 
-    /// Lowers the bound once the handshake fixed the effective limit.
+    /// Follows the handshake, which fixes the effective limit.
     void set_max_frame_bytes(std::uint64_t max_frame_bytes) { m_max_frame_bytes = max_frame_bytes; }
 
     Frame_violation violation() const { return m_violation; }
@@ -62,6 +64,15 @@ private:
 /// Compact serialization plus the terminating newline: the bytes written to
 /// the transport for one message.
 std::string encode_frame(const Json_value& value);
+
+/// What a waiting frame counts in the byte budget of a queue. The budget is
+/// against many frames that nobody takes. A frame above the size every peer
+/// reads is one message whose size both ends agreed on, and counts as that
+/// size: its length alone neither fills a queue nor ends a generation.
+constexpr std::uint64_t frame_queue_charge(std::uint64_t frame_bytes)
+{
+    return std::min(frame_bytes, limits::k_max_frame_bytes);
+}
 
 struct Frame_refusal
 {

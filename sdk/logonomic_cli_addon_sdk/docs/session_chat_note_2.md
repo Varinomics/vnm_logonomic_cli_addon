@@ -1,6 +1,6 @@
-# session-chat-note@1
+# session-chat-note@2
 
-`session-chat-note@1` lets the host of a live conversation tell the model
+`session-chat-note@2` lets the host of a live conversation tell the model
 something with a person's next message. An application whose user confirms or
 rejects what the AI proposed needs this: the AI learns of the outcome when the
 conversation goes on, and the person's message stays what the person wrote.
@@ -24,9 +24,14 @@ would be lost.
 }
 ```
 
-`note` is nonempty UTF-8 text without NUL of at most 16 KiB. The host sends it
-only while the pair is live, and tells its application when it is not. It never
-puts the text into `inputs` instead.
+`note` is nonempty UTF-8 text without NUL. Like the input text it must fit
+in the negotiated request frame. A live conversation may carry a chronology
+of speech and playback alongside the person's words, so there is no separate
+size limit on the note. If the combined request exceeds the provider's own
+transport limit, it rejects the whole request. Neither side shortens the note.
+
+The host sends it only while the pair is live and tells its application when
+it is unavailable. It never puts the text into `inputs` instead.
 
 ## What the provider guarantees
 

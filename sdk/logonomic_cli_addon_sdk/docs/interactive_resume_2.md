@@ -68,7 +68,7 @@ Request:
 }
 ```
 
-`title_instruction` is at most `k_max_title_instruction_bytes` (4096).
+`title_instruction` has any length that a frame of the connection can carry.
 The required `launch_environment` is the host's frozen effective selected
 launcher environment, including its platform, baseline and declared names,
 with overrides and removals already applied. Absent names stay absent; the
