@@ -278,6 +278,15 @@ if(LOGONOMIC_CLI_ADDON_SDK_BUILD_TESTS)
         add_test(NAME logonomic_cli_addon_session_chat_native_bridge_tests
             COMMAND logonomic_cli_addon_session_chat_native_bridge_tests)
         set_tests_properties(logonomic_cli_addon_session_chat_native_bridge_tests PROPERTIES TIMEOUT 60)
+
+        find_program(LOGONOMIC_CLI_ADDON_SDK_NODE_EXECUTABLE NAMES node nodejs)
+        if(LOGONOMIC_CLI_ADDON_SDK_NODE_EXECUTABLE)
+            add_test(NAME logonomic_cli_addon_session_chat_native_endpoint_tests
+                COMMAND "${LOGONOMIC_CLI_ADDON_SDK_NODE_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/session_chat_native_endpoint_tests.mjs"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/session_chat_native_endpoint.mjs")
+            set_tests_properties(logonomic_cli_addon_session_chat_native_endpoint_tests PROPERTIES TIMEOUT 60)
+        endif()
     endif()
 
     add_executable(logonomic_cli_addon_sdk_tests

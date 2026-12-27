@@ -185,7 +185,12 @@ export async function start_native_chat_endpoint({ registration_file, list, open
             socket.end();
             return;
         }
-        const method = { "chat-submit": "submit", "chat-respond": "respond", "chat-app-action": "app_action" }[request.operation];
+        const method = {
+            "chat-submit":     "submit",
+            "chat-respond":    "respond",
+            "chat-app-action": "app_action",
+            "chat-interrupt":  "interrupt",
+        }[request.operation];
         if (!method || !nonce(payload.operation_id)) {
             socket.destroy();
             return;

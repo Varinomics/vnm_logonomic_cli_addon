@@ -15,6 +15,7 @@ const registration_file = join(directory, "native.json");
 const stream_id = nonce();
 let projection;
 let dispatches = 0;
+const interruptions = [];
 let received;
 let release;
 let confirm_dispatch;
@@ -24,6 +25,9 @@ let endpoint;
 let watch;
 const state = { features: [{ id: "text", available: true }], input_available: true,
     history_complete: true, history_coverage: "complete" };
+const opened = ({ stream_id, conversation_id }) => ({
+    available: true, stream_id, conversation_id, title: "Native", features: state.features, input_available: true,
+});
 const record = { id: "native-message:0", message_id: "native-message", turn_id: "", role: "assistant",
     phase: "unknown", revision: 1, state: "in_progress", kind: "markdown", label: "", text: "hello", tool_call_id: "", data: {} };
 
@@ -126,18 +130,28 @@ try {
         list() { return { available: true, candidates: [{ id: "selected", title: "Native" }], cursor: "", more: false }; },
         open(payload, _authority, emit) {
             if (payload.conversation_id !== "selected") return { result: { available: false, reason: "selection_missing" } };
+            let answering = false;
             projection = new Native_chat_projection(emit);
             projection.publish([record], [], state);
-            return { result: { available: true, stream_id: payload.stream_id, conversation_id: "selected", title: "Native",
-                features: state.features, input_available: true }, close() { projection.close(); },
+            return { result: opened(payload), close() { projection.close(); },
             read_resource: request => projection.read_resource(request),
+            interrupt(payload, operation) {
+                interruptions.push(payload);
+                if (!answering) {
+                    return { disposition: "unavailable", reason: "native_turn_idle" };
+                }
+                operation.dispatched();
+                answering = false;
+                return { disposition: "accepted", receipt: "answer-ended", data: {} };
+            },
             async submit(payload, operation) {
                 operation.dispatched();
+                answering = true;
                 ++dispatches;
                 received = payload.inputs[0].text;
                 if (payload.inputs[0].text === "hold") { confirm_dispatch(); await native_pending; }
                 if (payload.inputs[0].text === "throw") throw new Error("native dispatch failure");
-                return { disposition: "accepted", receipt: payload.operation_id };
+                return { disposition: "accepted", receipt: payload.operation_id, data: {} };
             } };
         },
     });
@@ -158,6 +172,16 @@ try {
     assert.equal((await native_call(registration_file, "chat-submit", payload)).result.disposition, "accepted");
     assert.equal((await native_call(registration_file, "chat-submit", { inputs: payload.inputs, operation_id, stream_id })).result.disposition, "accepted");
     assert.equal(dispatches, 1, "canonical identical retry executes once");
+    const interrupt = request => native_call(registration_file, "chat-interrupt", request);
+    const ending = { stream_id, operation_id: nonce() };
+    const ended = await interrupt(ending);
+    assert.deepEqual(ended.result, { disposition: "accepted", receipt: "answer-ended", data: {} });
+    assert.deepEqual(await interrupt(ending), ended, "an identical interruption replays its receipt");
+    assert.equal((await interrupt({ stream_id, operation_id })).result.disposition, "rejected",
+        "interrupt and submit share one operation ledger");
+    const idle = { stream_id, operation_id: nonce() };
+    assert.deepEqual((await interrupt(idle)).result, { disposition: "unavailable", reason: "native_turn_idle" });
+    assert.deepEqual(interruptions, [ending, idle], "only fresh operations reach the selected view");
     const lengthy = "x".repeat(20 * 1024 * 1024);
     assert.equal((await native_call(registration_file, "chat-submit", { ...payload, operation_id: nonce(),
         inputs: [{ kind: "text", text: lengthy }] })).result.disposition, "accepted", "a message has no length of our own");
@@ -202,9 +226,18 @@ try {
     assert.equal((await native_call(registration_file, "chat-list", { cursor: "", limit: 64 })).result.available, true,
         "observer close leaves the native endpoint usable");
     await endpoint.close();
-    endpoint = await start_native_chat_endpoint({ registration_file, list() { return { available: false, reason: "reloaded" }; }, open() {} });
+    endpoint = await start_native_chat_endpoint({ registration_file,
+        list() { return { available: false, reason: "reloaded" }; },
+        open(payload) { return { result: opened(payload), close() {} }; },
+    });
     const replacement_credentials = JSON.parse(await readFile(registration_file, "utf8"));
     assert.notEqual(replacement_credentials.instance_id, credentials.instance_id, "native reload creates fresh authority");
+    const reloaded = nonce();
+    watch = await connect_native(registration_file, "chat-open", { stream_id: reloaded, conversation_id: "selected" });
+    assert.equal((await watch.next()).result.available, true);
+    assert.deepEqual((await interrupt({ stream_id: reloaded, operation_id: nonce() })).result,
+        { disposition: "unavailable", reason: "native_chat_operation_unavailable" },
+        "a view without an interrupt callback gives an explicit refusal");
     console.log("PASS shared native endpoint protocol fixture");
 }
 finally {

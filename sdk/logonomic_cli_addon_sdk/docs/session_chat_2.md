@@ -233,6 +233,7 @@ follows:
 | `chat-list` | Native cursor and limit; `{result:<v2 list result>}` |
 | `chat-open` | Stream ID and explicitly selected conversation ID; first reply `{result:<v2 open result>}`, then the held event stream |
 | `chat-submit` | Complete existing v2 submit request; native mutation result |
+| `chat-interrupt` | [Interrupt request](session_chat_interrupt_1.md) with stream and operation IDs, returning a native mutation result |
 | `chat-respond` | Complete existing v2 pending-request response; native mutation result |
 | `chat-app-action` | Complete existing v2 widget action; native mutation result |
 | `chat-resource` | Complete existing v2 bounded read request; `{result:<v2 resource read result>}` |
@@ -312,9 +313,15 @@ an available view. `authority` contains the host's provider session ID and
 transition nonce. The endpoint requires that same authority on every later
 view command; the provider also checks native activation identity.
 
-Mutation callbacks receive `{signal,dispatched}`. Call `dispatched()` immediately
-before the native mutation, after native target/request validation and any input
-acquisition. A throw after that boundary is uncertain. Only a native
+For [session-chat-interrupt@1](session_chat_interrupt_1.md), supply an
+`interrupt` callback on views that can end an answer and keep the conversation
+open. When no answer is running, return `unavailable` with `native_turn_idle`.
+On a view without this callback the endpoint returns `unavailable` with
+`native_chat_operation_unavailable`.
+
+Mutation callbacks receive `(payload,{signal,dispatched})`. Call `dispatched()`
+immediately before the native mutation, after native target/request validation
+and any input acquisition. A throw after that boundary is uncertain. Only a native
 acknowledgment can establish acceptance. A void API or a request disappearing
 does not establish an accepted receipt. A native operation that outlives the
 60-second transport deadline continues occupying its finite pending slot until
@@ -358,10 +365,13 @@ replacement gets fresh endpoint authority; already captured connections cannot
 reconnect to that replacement. Closing a registration removes only the
 instance's own file.
 
-`tests/session_chat_native_endpoint_tests.mjs` exercises the shipped module's
-protocol, replay, captured authority, opaque resources, reset, descendant
-ownership, late native acceptance and loader replacement. Provider package
-gates can register this test with their provider prefix. Test-only helpers in
+When Node.js is available, the standalone SDK registers
+`tests/session_chat_native_endpoint_tests.mjs` as
+`logonomic_cli_addon_session_chat_native_endpoint_tests`. It exercises the
+shipped module's protocol, optional interruption, replay, captured authority,
+opaque resources, reset, descendant ownership, late native acceptance and
+loader replacement. Provider package gates can register this test with their
+provider prefix. Test-only helpers in
 `tests/support/native_chat_{client.mjs,host.cpp}` let native-event fixtures cross
 the actual packaged adapter and SDK host protocol. These tests are separate
 from stock-runtime and desktop-renderer qualification.
