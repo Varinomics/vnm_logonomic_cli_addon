@@ -61,8 +61,8 @@ struct Tool_confinement_acknowledgment
 {
     bool                     enforced = false;
     std::string              reason;
-    std::vector<std::string> tool_names;
-    std::vector<std::string> environment_names;
+    std::vector<std::string> tool_names        = {};
+    std::vector<std::string> environment_names = {};
 };
 
 Json_value encode_tool_confinement_request(const Tool_confinement_request& request);

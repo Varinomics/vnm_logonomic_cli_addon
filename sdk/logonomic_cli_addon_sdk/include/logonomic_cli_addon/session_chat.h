@@ -243,7 +243,7 @@ struct Session_chat_submit_request
     std::vector<Session_chat_input> inputs;
     /// The host's words for the model beside the inputs; empty: none. Present
     /// only while session-chat-note@2 is live.
-    std::string note;
+    std::string note = {};
 };
 
 enum class Session_chat_response_kind { ANSWER, CANCEL };
